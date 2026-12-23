@@ -12,6 +12,7 @@ this fetch script plus summary statistics.
 Usage:
     python3 backtest/fetch_data.py [--source stooq|yahoo] [--out PATH]
 """
+
 from __future__ import annotations
 
 import argparse
@@ -19,7 +20,7 @@ import io
 import json
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -38,11 +39,13 @@ def fetch_stooq() -> pd.DataFrame:
 
 
 def fetch_yahoo(ticker: str = "^N225") -> pd.DataFrame:
-    period1 = int(datetime(1985, 1, 1, tzinfo=timezone.utc).timestamp())
-    period2 = int(datetime.now(timezone.utc).timestamp())
-    url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
-           f"{urllib.parse.quote(ticker)}"
-           f"?period1={period1}&period2={period2}&interval=1d&events=div,split")
+    period1 = int(datetime(1985, 1, 1, tzinfo=UTC).timestamp())
+    period2 = int(datetime.now(UTC).timestamp())
+    url = (
+        "https://query1.finance.yahoo.com/v8/finance/chart/"
+        f"{urllib.parse.quote(ticker)}"
+        f"?period1={period1}&period2={period2}&interval=1d&events=div,split"
+    )
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=60) as r:
         payload = json.loads(r.read().decode("utf-8"))
@@ -53,13 +56,19 @@ def fetch_yahoo(ticker: str = "^N225") -> pd.DataFrame:
     adj = result["indicators"].get("adjclose", [{}])[0].get("adjclose")
     if adj:
         quote = {**quote, "close": adj}
-    df = pd.DataFrame({
-        "date": pd.to_datetime(result["timestamp"], unit="s", utc=True)
-                  .tz_convert("Asia/Tokyo").tz_localize(None).normalize(),
-        "open": quote["open"], "high": quote["high"],
-        "low": quote["low"], "close": quote["close"],
-        "volume": quote.get("volume"),
-    })
+    df = pd.DataFrame(
+        {
+            "date": pd.to_datetime(result["timestamp"], unit="s", utc=True)
+            .tz_convert("Asia/Tokyo")
+            .tz_localize(None)
+            .normalize(),
+            "open": quote["open"],
+            "high": quote["high"],
+            "low": quote["low"],
+            "close": quote["close"],
+            "volume": quote.get("volume"),
+        }
+    )
     return df
 
 
@@ -73,10 +82,12 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
         if col not in df.columns:
             df[col] = pd.NA
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = (df.dropna(subset=["close"])
-            .drop_duplicates(subset="date", keep="last")
-            .sort_values("date")
-            .reset_index(drop=True))
+    df = (
+        df.dropna(subset=["close"])
+        .drop_duplicates(subset="date", keep="last")
+        .sort_values("date")
+        .reset_index(drop=True)
+    )
     if df.empty:
         raise ValueError("no rows after cleaning")
     if (df["close"] <= 0).any():
@@ -84,27 +95,34 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
     # Catch broken split adjustments (1306.T adjclose jumps 10x in 2026).
     jump = df["close"].pct_change().abs().max()
     if jump > 0.5:
-        raise ValueError(f"implausible daily jump {jump:.1%} - "
-                         "split adjustment may be broken")
+        raise ValueError(
+            f"implausible daily jump {jump:.1%} - split adjustment may be broken"
+        )
     return df[["date", "open", "high", "low", "close", "volume"]]
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--source", choices=[*SOURCES, "auto"], default="auto")
-    ap.add_argument("--ticker", default="^N225",
-                    help="Yahoo ticker, e.g. ^N225, ^GSPC, 1306.T (TOPIX proxy)")
+    ap.add_argument(
+        "--ticker",
+        default="^N225",
+        help="Yahoo ticker, e.g. ^N225, ^GSPC, 1306.T (TOPIX proxy)",
+    )
     ap.add_argument("--out", default="data/nikkei225_daily.csv")
     args = ap.parse_args()
 
-    order = (["stooq", "yahoo"] if args.source == "auto"
-             and args.ticker == "^N225" else
-             ["yahoo"] if args.source == "auto" else [args.source])
+    order = (
+        ["stooq", "yahoo"]
+        if args.source == "auto" and args.ticker == "^N225"
+        else ["yahoo"]
+        if args.source == "auto"
+        else [args.source]
+    )
     last_err: Exception | None = None
     for name in order:
         try:
-            df = clean(fetch_yahoo(args.ticker) if name == "yahoo"
-                       else SOURCES[name]())
+            df = clean(fetch_yahoo(args.ticker) if name == "yahoo" else SOURCES[name]())
             break
         except Exception as e:  # noqa: BLE001 - report and try fallback
             print(f"{name}: FAILED ({e})")
@@ -115,10 +133,12 @@ def main() -> None:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(out, index=False, date_format="%Y-%m-%d")
-    print(f"source={name} rows={len(df)} "
-          f"range={df['date'].iloc[0].date()}..{df['date'].iloc[-1].date()} "
-          f"first_close={df['close'].iloc[0]:.2f} "
-          f"last_close={df['close'].iloc[-1]:.2f} -> {out}")
+    print(
+        f"source={name} rows={len(df)} "
+        f"range={df['date'].iloc[0].date()}..{df['date'].iloc[-1].date()} "
+        f"first_close={df['close'].iloc[0]:.2f} "
+        f"last_close={df['close'].iloc[-1]:.2f} -> {out}"
+    )
 
 
 if __name__ == "__main__":

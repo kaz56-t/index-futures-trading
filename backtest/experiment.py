@@ -32,6 +32,7 @@ Usage:
     python3 backtest/experiment.py run experiments/rsi-robustness.json
     python3 backtest/experiment.py summary [--top 20]
 """
+
 from __future__ import annotations
 
 import argparse
@@ -40,14 +41,23 @@ import itertools
 import json
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from backtest import CONTRACTS, Config, Contract, STRATEGIES, load_csv, metrics, run_backtest  # noqa: E402
 from trades import extract_trades, trade_stats  # noqa: E402
+
+from backtest import (  # noqa: E402
+    CONTRACTS,
+    STRATEGIES,
+    Config,
+    Contract,
+    load_csv,
+    metrics,
+    run_backtest,
+)
 
 REGISTRY = Path("results/experiment_registry.jsonl")
 
@@ -55,7 +65,8 @@ REGISTRY = Path("results/experiment_registry.jsonl")
 def git_hash() -> str:
     try:
         return subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+            ["git", "rev-parse", "--short", "HEAD"], text=True
+        ).strip()
     except Exception:
         return "unknown"
 
@@ -64,8 +75,10 @@ def expand_grid(grid: dict) -> list[dict]:
     if not grid:
         return [{}]
     keys = sorted(grid)
-    return [dict(zip(keys, combo))
-            for combo in itertools.product(*(grid[k] for k in keys))]
+    return [
+        dict(zip(keys, combo, strict=True))
+        for combo in itertools.product(*(grid[k] for k in keys))
+    ]
 
 
 def split_masks(n: int, split: dict) -> tuple[slice, list[slice]]:
@@ -84,12 +97,14 @@ def split_masks(n: int, split: dict) -> tuple[slice, list[slice]]:
 def slice_metrics(res: pd.DataFrame, slices: list[slice], cfg: Config) -> dict:
     """Metrics over concatenated slices (walk-forward OOS blocks)."""
     pnl = pd.concat([res["pnl_yen"].iloc[s] for s in slices])
-    sub = pd.DataFrame({
-        "close": pd.concat([res["close"].iloc[s] for s in slices]),
-        "position": pd.concat([res["position"].iloc[s] for s in slices]),
-        "pnl_yen": pnl,
-        "cost_yen": pd.concat([res["cost_yen"].iloc[s] for s in slices]),
-    })
+    sub = pd.DataFrame(
+        {
+            "close": pd.concat([res["close"].iloc[s] for s in slices]),
+            "position": pd.concat([res["position"].iloc[s] for s in slices]),
+            "pnl_yen": pnl,
+            "cost_yen": pd.concat([res["cost_yen"].iloc[s] for s in slices]),
+        }
+    )
     sub["equity_yen"] = cfg.capital_yen + sub["pnl_yen"].cumsum()
     return metrics(sub, cfg)
 
@@ -104,12 +119,13 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
         df = df[df.index <= data["end"]]
     base = CONTRACTS[spec.get("contract", "nikkei225_micro")]
     slip = float(spec.get("slippage_ticks", 1.0))
-    contract = Contract(base.name, base.multiplier, base.tick_size,
-                        base.commission_yen, slip)
-    contract_x2 = Contract(base.name, base.multiplier, base.tick_size,
-                           base.commission_yen, slip * 2)
-    cfg = Config(float(spec.get("capital_yen", 500_000)),
-                 int(spec.get("contracts", 1)))
+    contract = Contract(
+        base.name, base.multiplier, base.tick_size, base.commission_yen, slip
+    )
+    contract_x2 = Contract(
+        base.name, base.multiplier, base.tick_size, base.commission_yen, slip * 2
+    )
+    cfg = Config(float(spec.get("capital_yen", 500_000)), int(spec.get("contracts", 1)))
     is_slice, oos_slices = split_masks(len(df), spec.get("split", {}))
 
     bh = run_backtest(df, pd.Series(1.0, index=df.index), contract, cfg)
@@ -129,18 +145,20 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
             is_m = slice_metrics(res, [is_slice], cfg)
             oos_m = slice_metrics(res, oos_slices, cfg)
             oos_x2 = slice_metrics(res_x2, oos_slices, cfg)
-            trades = extract_trades(res, contract.cost_per_contract_side,
-                                    cfg.contracts)
+            trades = extract_trades(res, contract.cost_per_contract_side, cfg.contracts)
             gates = {
                 "oos_pnl_positive": oos_m["total_pnl_yen"] > 0,
-                "oos_sharpe_beats_bh": oos_m["sharpe_on_capital"] > bh_oos["sharpe_on_capital"],
+                "oos_sharpe_beats_bh": oos_m["sharpe_on_capital"]
+                > bh_oos["sharpe_on_capital"],
                 "survives_slippage_x2": oos_x2["total_pnl_yen"] > 0,
             }
             trial_key = json.dumps(
                 [spec["name"], name, p, data, spec.get("split")],
-                sort_keys=True, ensure_ascii=False)
+                sort_keys=True,
+                ensure_ascii=False,
+            )
             rec = {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
                 "spec": spec["name"],
                 "hypothesis": spec.get("hypothesis", ""),
                 "trial_id": hashlib.sha256(trial_key.encode()).hexdigest()[:12],
@@ -156,8 +174,10 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
                 "is": is_m,
                 "oos": oos_m,
                 "oos_slippage_x2_pnl_yen": oos_x2["total_pnl_yen"],
-                "bh_oos": {"total_pnl_yen": bh_oos["total_pnl_yen"],
-                           "sharpe_on_capital": bh_oos["sharpe_on_capital"]},
+                "bh_oos": {
+                    "total_pnl_yen": bh_oos["total_pnl_yen"],
+                    "sharpe_on_capital": bh_oos["sharpe_on_capital"],
+                },
                 "trades": trade_stats(trades),
                 "gates": gates,
                 "passes_gates": all(gates.values()),
@@ -174,8 +194,11 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
 def load_registry(registry: Path = REGISTRY) -> list[dict]:
     if not registry.exists():
         return []
-    return [json.loads(line) for line in
-            registry.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [
+        json.loads(line)
+        for line in registry.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
 def summary(top: int = 20, registry: Path = REGISTRY) -> str:
@@ -186,8 +209,7 @@ def summary(top: int = 20, registry: Path = REGISTRY) -> str:
     # multiple-testing purposes counts unique trials ever tried).
     latest = {r["trial_id"]: r for r in records}
     uniq = list(latest.values())
-    ranked = sorted(uniq, key=lambda r: r["oos"]["sharpe_on_capital"],
-                    reverse=True)
+    ranked = sorted(uniq, key=lambda r: r["oos"]["sharpe_on_capital"], reverse=True)
     lines = [
         f"総試行数（ユニーク）: {len(uniq)}  /  レジストリ総行数: {len(records)}",
         "※ 試行数が多いほど「一番良かったもの」は偶然で良く見える。"
@@ -204,14 +226,17 @@ def summary(top: int = 20, registry: Path = REGISTRY) -> str:
             f"{r['oos_slippage_x2_pnl_yen']:>10,} "
             f"{'PASS' if r['passes_gates'] else '-':>5}  "
             f"{r['strategy']} {json.dumps(r['params'], ensure_ascii=False)} "
-            f"({r['spec']})")
+            f"({r['spec']})"
+        )
     passed = [r for r in uniq if r["passes_gates"]]
     lines += ["", f"ゲート通過: {len(passed)} / {len(uniq)} 試行"]
     for r in passed:
-        lines.append(f"  PASS {r['strategy']} "
-                     f"{json.dumps(r['params'], ensure_ascii=False)} "
-                     f"OOS Sharpe {r['oos']['sharpe_on_capital']} "
-                     f"(BH {r['bh_oos']['sharpe_on_capital']})")
+        lines.append(
+            f"  PASS {r['strategy']} "
+            f"{json.dumps(r['params'], ensure_ascii=False)} "
+            f"OOS Sharpe {r['oos']['sharpe_on_capital']} "
+            f"(BH {r['bh_oos']['sharpe_on_capital']})"
+        )
     if not passed:
         lines.append("  通過なし。実弾候補はまだ無い、というのが現在の結論。")
     return "\n".join(lines)
@@ -233,11 +258,13 @@ def main() -> None:
         passed = sum(r["passes_gates"] for r in records)
         best = max(records, key=lambda r: r["oos"]["sharpe_on_capital"])
         print(f"{args.spec}: {len(records)} trials, gate pass {passed}")
-        print(f"best OOS: {best['strategy']} "
-              f"{json.dumps(best['params'], ensure_ascii=False)} "
-              f"Sharpe {best['oos']['sharpe_on_capital']} "
-              f"P&L {best['oos']['total_pnl_yen']:,} yen "
-              f"(BH Sharpe {best['bh_oos']['sharpe_on_capital']})")
+        print(
+            f"best OOS: {best['strategy']} "
+            f"{json.dumps(best['params'], ensure_ascii=False)} "
+            f"Sharpe {best['oos']['sharpe_on_capital']} "
+            f"P&L {best['oos']['total_pnl_yen']:,} yen "
+            f"(BH Sharpe {best['bh_oos']['sharpe_on_capital']})"
+        )
     else:
         print(summary(args.top, Path(args.registry)))
 

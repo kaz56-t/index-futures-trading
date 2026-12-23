@@ -2,6 +2,7 @@
 
 pytest でも、`python3 tests/test_strategy_interface.py` でも実行できる。
 """
+
 import sys
 from pathlib import Path
 
@@ -16,21 +17,18 @@ from strategies import GoldenCrossStrategy, Strategy  # noqa: E402
 
 def _df(n=120):
     idx = pd.bdate_range("2020-01-01", periods=n)
-    close = 100 * np.exp(np.cumsum(
-        np.random.default_rng(3).normal(0.001, 0.01, n)))
+    close = 100 * np.exp(np.cumsum(np.random.default_rng(3).normal(0.001, 0.01, n)))
     return pd.DataFrame({"close": close}, index=idx)
 
 
 def test_golden_cross_matches_backtest_prototype():
     df = _df()
     for allow_short in (True, False):
-        strategy = GoldenCrossStrategy(fast=5, slow=25,
-                                       allow_short=allow_short)
+        strategy = GoldenCrossStrategy(fast=5, slow=25, allow_short=allow_short)
         got = strategy.checked_target_positions(df)
         want = golden_cross(df, fast=5, slow=25, allow_short=allow_short)
         pd.testing.assert_series_equal(got, want.astype(float))
-        assert strategy.params() == {"fast": 5, "slow": 25,
-                                     "allow_short": allow_short}
+        assert strategy.params() == {"fast": 5, "slow": 25, "allow_short": allow_short}
 
 
 def test_warmup_flat_and_values():
@@ -43,12 +41,13 @@ def test_warmup_flat_and_values():
 def test_latest_target_for_live_use():
     df = _df()
     strategy = GoldenCrossStrategy()
-    assert strategy.latest_target(df) == \
-        strategy.checked_target_positions(df).iloc[-1]
+    assert strategy.latest_target(df) == strategy.checked_target_positions(df).iloc[-1]
     # バーを1本ずつ増やしても、最後の判断は系列計算と一致する
     for end in (30, 60, 120):
-        assert strategy.latest_target(df.iloc[:end]) == \
-            strategy.checked_target_positions(df).iloc[end - 1]
+        assert (
+            strategy.latest_target(df.iloc[:end])
+            == strategy.checked_target_positions(df).iloc[end - 1]
+        )
 
 
 def test_invalid_params_rejected():

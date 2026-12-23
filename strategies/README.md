@@ -9,13 +9,13 @@
 
 ```python
 class Strategy(ABC):
-    name: ClassVar[str]          # 識別子（実験記録・設定で使う）
-    description: ClassVar[str]   # 何を狙うか、1〜2行
+    name: ClassVar[str]  # 識別子（実験記録・設定で使う）
+    description: ClassVar[str]  # 何を狙うか、1〜2行
 
-    def params(self) -> dict: ...          # パラメータを dict で返す
+    def params(self) -> dict: ...  # パラメータを dict で返す
     def target_positions(self, bars: pd.DataFrame) -> pd.Series: ...
     def checked_target_positions(self, bars) -> pd.Series: ...  # 出力を検証
-    def latest_target(self, bars) -> float: ...                 # 実発注側用
+    def latest_target(self, bars) -> float: ...  # 実発注側用
 ```
 
 約束ごと:

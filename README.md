@@ -26,6 +26,10 @@
 - 有償データの生データ、口座残高・約定履歴の生ログはコミットしない
 - 変更は branch + PR 経由。`main` への直接 push はしない
   （`feat/**` `fix/**` `docs/**` `chore/**` ブランチは Actions が PR を自動作成）
+- テストをちゃんと書く。CI（ruff の lint / format チェック + pytest）は
+  GitHub Actions とローカルの両方で回す。ローカルは `make ci`
+  （初回のみ `pip install -r requirements-dev.txt`）。整形は `make format`。
+  CI が通った PR は自動マージの対象にする
 - 実発注の前に必ず検証環境（kabuステーションAPI ポート18081）と
   ペーパートレードを通す
 
