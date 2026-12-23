@@ -1,0 +1,74 @@
+{
+  "name": "long-only-cross-index-sp500",
+  "hypothesis": "ショート側が足を引っ張るためロングのみに限定し、長期MA上でのみ持つ/押し目買い/高ボラ回避のフィルタで下落局面を避ければ、OOSでも買い持ちにリスク調整後で勝てる可能性がある。同じ戦略・パラメータが他指数でも再現すれば偶然の可能性が下がる。グリッドは事前に8通り/指数に限定。",
+  "data": {
+    "csv": "data/sp500_daily.csv",
+    "source": "yahoo ^GSPC daily",
+    "start": "2000-01-01",
+    "end": null
+  },
+  "contract": "sp500_hypothetical",
+  "capital_yen": 500000,
+  "contracts": 1,
+  "slippage_ticks": 1.0,
+  "split": {
+    "type": "walk_forward",
+    "folds": 5
+  },
+  "strategies": [
+    {
+      "name": "ma_trend_long",
+      "params_grid": {
+        "trend": [
+          100,
+          200
+        ]
+      }
+    },
+    {
+      "name": "golden_cross_trend_filter",
+      "params_grid": {
+        "fast": [
+          5,
+          20
+        ],
+        "slow": [
+          50
+        ],
+        "trend": [
+          200
+        ]
+      }
+    },
+    {
+      "name": "rsi_dip_buy_trend",
+      "params_grid": {
+        "period": [
+          14
+        ],
+        "low": [
+          30,
+          35
+        ],
+        "exit_rsi": [
+          55
+        ],
+        "trend": [
+          200
+        ]
+      }
+    },
+    {
+      "name": "ma_trend_vol_filter",
+      "params_grid": {
+        "trend": [
+          200
+        ],
+        "vol_mult": [
+          1.0,
+          1.5
+        ]
+      }
+    }
+  ]
+}
