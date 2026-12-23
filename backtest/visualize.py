@@ -181,11 +181,16 @@ def main() -> None:
 <html lang="ja"><head><meta charset="utf-8">
 <title>バックテスト可視化レポート</title>
 <style>
-body{{font-family:sans-serif;max-width:1150px;margin:2em auto;padding:0 1em;color:#222}}
-img{{max-width:100%}} table{{border-collapse:collapse;margin:1em 0}}
-th,td{{border:1px solid #ccc;padding:4px 10px;text-align:left;font-size:14px}}
-h2{{border-bottom:2px solid #444;padding-bottom:4px;margin-top:2em}}
-.note{{background:#f4f4f4;padding:1em;border-radius:6px}}
+:root{{color-scheme:light dark;--bg:#fff;--fg:#222;--border:#ccc;--note:#f4f4f4}}
+@media (prefers-color-scheme:dark){{
+:root{{--bg:#16181d;--fg:#e8e8e8;--border:#444;--note:#23262d}}}}
+body{{font-family:sans-serif;max-width:1150px;margin:2em auto;padding:0 1em;
+background:var(--bg);color:var(--fg)}}
+img{{max-width:100%;background:#fff;border-radius:6px}}
+table{{border-collapse:collapse;margin:1em 0}}
+th,td{{border:1px solid var(--border);padding:4px 10px;text-align:left;font-size:14px}}
+h2{{border-bottom:2px solid var(--border);padding-bottom:4px;margin-top:2em}}
+.note{{background:var(--note);padding:1em;border-radius:6px}}
 </style></head><body>
 <h1>バックテスト可視化レポート</h1>
 <div class="note">
