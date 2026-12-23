@@ -125,12 +125,18 @@ def donchian(df: pd.DataFrame, lookback: int = 20,
     close = df["close"].astype(float)
     hi = close.shift(1).rolling(lookback).max()
     lo = close.shift(1).rolling(lookback).min()
-    sig = pd.Series(0.0, index=df.index)
-    sig[close > hi] = 1.0
-    if allow_short:
-        sig[close < lo] = -1.0
-    # Hold until opposite breakout (forward-fill last breakout state).
-    return sig.replace(0.0, np.nan).ffill().fillna(0.0)
+    # State machine: long breakout -> long, short breakout -> short
+    # (or flat when allow_short=False). The previous ffill version never
+    # exited a long when allow_short=False, degenerating to buy-and-hold.
+    state = 0.0
+    out = np.zeros(len(df))
+    for i, (c, h, l) in enumerate(zip(close, hi, lo)):
+        if pd.notna(h) and c > h:
+            state = 1.0
+        elif pd.notna(l) and c < l:
+            state = -1.0 if allow_short else 0.0
+        out[i] = state
+    return pd.Series(out, index=df.index)
 
 
 def rsi_mean_reversion(df: pd.DataFrame, period: int = 14,
