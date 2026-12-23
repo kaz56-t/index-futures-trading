@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Accumulate intraday bars for CME Nikkei futures (Yahoo ``NIY=F``).
 
-Why this exists (see docs/intraday-data-sources-2026-12-23.md):
+Why this exists (see docs/data-sources.md):
 Yahoo only keeps 60 days of 5m/15m bars and 730 days of 60m bars, so
 anything we want to use later has to be fetched now and appended to a
 local store. Re-running is idempotent: bars are deduplicated by

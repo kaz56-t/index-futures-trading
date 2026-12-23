@@ -1,4 +1,4 @@
-"""Reproduce docs/backtest-report-2026-12-23.md numbers.
+"""Reproduce docs/research-log.md numbers.
 
 Run from repo root after backtest/fetch_data.py:
     python3 backtest/run_daily_report.py
