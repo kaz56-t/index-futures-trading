@@ -65,6 +65,10 @@ def strategy_section(name: str, label: str, res: pd.DataFrame,
         ("保有率 (%)", m["exposure_pct"]),
         ("総コスト (円)", f"{m['total_cost_yen']:,}"),
     ]
+    parts.append('<p class="guide">見方: まず「損益・Sharpe・最大ドローダウン」を'
+                 '冒頭の買い持ちと比べる。勝率が高くても平均損失が平均利益より'
+                 '大きければ全体では負けやすい。ロング/ショート別損益で、'
+                 'どちら側が足を引っ張っているかを見る。</p>')
     parts.append("<table>" + "".join(
         f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in rows) + "</table>")
 
@@ -81,6 +85,10 @@ def strategy_section(name: str, label: str, res: pd.DataFrame,
     dd = res["equity_yen"] - res["equity_yen"].cummax()
     axes[1].fill_between(res.index, dd, 0, color="crimson", alpha=0.5)
     axes[1].set_ylabel("drawdown (yen)")
+    parts.append('<p class="guide">見方: 上段は累積損益。買い持ち（薄い線）より'
+                 '上にある期間が勝っている期間、下段の赤い谷がピークからの'
+                 '落ち込み（ドローダウン）。谷が深く長いほど、実運用で'
+                 '耐えるのがつらい戦略。</p>')
     parts.append(_img(_png(fig), "equity and drawdown"))
 
     if not trades.empty:
@@ -91,6 +99,8 @@ def strategy_section(name: str, label: str, res: pd.DataFrame,
         ax.axhline(0, color="gray", lw=0.6)
         ax.set_ylabel("trade P&L (yen)")
         ax.set_title(f"{label}: per-trade P&L (green=win, red=loss)")
+        parts.append('<p class="guide">見方: 1本の棒が1トレード（緑=勝ち、赤=負け）。'
+                 '大きな赤が集中する時期、勝ちが一部の大きな緑に依存していないかを見る。</p>')
         parts.append(_img(_png(fig), "per-trade pnl"))
 
         # Yearly P&L bars + monthly heatmap
@@ -103,6 +113,8 @@ def strategy_section(name: str, label: str, res: pd.DataFrame,
         ax.set_ylabel("P&L (yen)")
         ax.set_title(f"{label}: yearly P&L")
         plt.setp(ax.get_xticklabels(), rotation=60, ha="right", fontsize=7)
+        parts.append('<p class="guide">見方: 年ごとの損益。特定の年だけ大きく勝って'
+                 '他は負け、という形は相場環境への依存が強いサイン。</p>')
         parts.append(_img(_png(fig), "yearly pnl"))
 
         monthly = daily.groupby([daily.index.year, daily.index.month]).sum().unstack()
@@ -116,6 +128,8 @@ def strategy_section(name: str, label: str, res: pd.DataFrame,
         ax.set_xlabel("month")
         ax.set_title(f"{label}: monthly P&L heatmap (yen)")
         fig.colorbar(im, ax=ax, shrink=0.9)
+        parts.append('<p class="guide">見方: 縦が年、横が月、緑がプラス・赤がマイナス。'
+                 '赤の塊が続く期間が、この戦略が苦手な相場環境。</p>')
         parts.append(_img(_png(fig), "monthly heatmap"))
 
         # Holding-period distribution
@@ -125,13 +139,22 @@ def strategy_section(name: str, label: str, res: pd.DataFrame,
         ax.set_xlabel("holding bars (days)")
         ax.set_ylabel("trades")
         ax.set_title(f"{label}: holding period")
+        parts.append('<p class="guide">見方: 1トレードを何日持つかの分布。'
+                 '右に長い尾があると、たまに長く捕まるトレードがある。</p>')
         parts.append(_img(_png(fig), "holding period"))
 
         # Recent trades table (last 30)
         tail = trades.tail(30).copy()
         tail["entry_date"] = tail["entry_date"].dt.strftime("%Y-%m-%d")
         tail["exit_date"] = tail["exit_date"].dt.strftime("%Y-%m-%d")
-        parts.append("<h3>直近30トレード</h3>" + tail.to_html(index=False, border=0))
+        for col in ("entry_close", "exit_close"):
+            tail[col] = tail[col].map(lambda v: f"{v:,.0f}")
+        tail["pnl_yen"] = tail["pnl_yen"].map(lambda v: f"{v:+,}")
+        parts.append("<h3>直近30トレード</h3>"
+                     '<p class="guide">見方: direction は 1=ロング、-1=ショート。'
+                     'entry_close / exit_close は建てた日・手仕舞いした日の指数終値、'
+                     'pnl_yen はコスト込み損益（円）。</p>'
+                     + tail.to_html(index=False, border=0))
     return "\n".join(parts)
 
 
@@ -191,6 +214,7 @@ table{{border-collapse:collapse;margin:1em 0}}
 th,td{{border:1px solid var(--border);padding:4px 10px;text-align:left;font-size:14px}}
 h2{{border-bottom:2px solid var(--border);padding-bottom:4px;margin-top:2em}}
 .note{{background:var(--note);padding:1em;border-radius:6px}}
+.guide{{font-size:14px;opacity:.85;margin:.6em 0 .3em}}
 </style></head><body>
 <h1>バックテスト可視化レポート</h1>
 <div class="note">
