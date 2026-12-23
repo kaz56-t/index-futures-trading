@@ -47,6 +47,15 @@ CONTRACTS = {
     "nikkei225_mini": Contract("nikkei225_mini", 100, 5, 38.5),
     "nikkei225_large": Contract("nikkei225_large", 1000, 10, 275),
     "topix_mini": Contract("topix_mini", 1000, 0.25, 41.8),
+    # Hypothetical cross-index validation contracts (2026-12-23).
+    # Sized so notional and per-side cost are roughly comparable to one
+    # Nikkei 225 micro contract; NOT a real tradable contract spec.
+    # TOPIX itself is unavailable on Yahoo, so 1308.T (TOPIX ETF)
+    # adjusted close is the proxy; multiplier maps price to ~600k yen.
+    # (1306.T/1475.T adjclose has a broken 10x jump at the 2026 split.)
+    "topix_proxy_hypothetical": Contract("topix_proxy_hypothetical", 150, 0.1, 41.8),
+    # S&P 500: e-Smart does not offer it; cost is a placeholder only.
+    "sp500_hypothetical": Contract("sp500_hypothetical", 80, 0.25, 40),
 }
 
 
@@ -226,11 +235,75 @@ def llm_signal(df: pd.DataFrame, signal_csv: str | Path,
                      index=df.index)
 
 
+def _rsi(close: pd.Series, period: int) -> pd.Series:
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(period).mean()
+    loss = (-delta.clip(upper=0)).rolling(period).mean()
+    return 100 - 100 / (1 + gain / loss.replace(0, np.nan))
+
+
+def ma_trend_long(df: pd.DataFrame, trend: int = 200) -> pd.Series:
+    """Long only while close is above its long moving average."""
+    close = df["close"].astype(float)
+    ma = close.rolling(trend).mean()
+    sig = pd.Series(np.where(close > ma, 1.0, 0.0), index=df.index)
+    sig[ma.isna()] = 0.0
+    return sig
+
+
+def golden_cross_trend_filter(df: pd.DataFrame, fast: int = 5,
+                              slow: int = 50, trend: int = 200) -> pd.Series:
+    """Golden-cross long, but only in a long-term uptrend."""
+    close = df["close"].astype(float)
+    f, s, ma = (close.rolling(fast).mean(), close.rolling(slow).mean(),
+                close.rolling(trend).mean())
+    sig = pd.Series(np.where((f > s) & (close > ma), 1.0, 0.0),
+                    index=df.index)
+    sig[f.isna() | s.isna() | ma.isna()] = 0.0
+    return sig
+
+
+def rsi_dip_buy_trend(df: pd.DataFrame, period: int = 14, low: float = 35,
+                      exit_rsi: float = 55, trend: int = 200) -> pd.Series:
+    """Buy RSI dips only above the long MA; exit on RSI recovery or
+    loss of the trend. Long only, state machine."""
+    close = df["close"].astype(float)
+    ma = close.rolling(trend).mean()
+    rsi = _rsi(close, period)
+    state, out = 0.0, np.zeros(len(df))
+    for i, (c, m, r) in enumerate(zip(close, ma, rsi)):
+        if pd.notna(m) and pd.notna(r):
+            if state == 0.0 and r < low and c > m:
+                state = 1.0
+            elif state == 1.0 and (r > exit_rsi or c < m):
+                state = 0.0
+        out[i] = state
+    return pd.Series(out, index=df.index)
+
+
+def ma_trend_vol_filter(df: pd.DataFrame, trend: int = 200,
+                        vol_mult: float = 1.5) -> pd.Series:
+    """MA-trend long, flat when 20d realised vol exceeds vol_mult times
+    its trailing 250d median (crisis-volatility avoidance)."""
+    close = df["close"].astype(float)
+    ma = close.rolling(trend).mean()
+    vol = close.pct_change().rolling(20).std()
+    vol_ref = vol.rolling(250).median()
+    sig = pd.Series(np.where((close > ma) & (vol <= vol_mult * vol_ref),
+                             1.0, 0.0), index=df.index)
+    sig[ma.isna() | vol_ref.isna()] = 0.0
+    return sig
+
+
 STRATEGIES = {
     "golden_cross": golden_cross,
     "donchian": donchian,
     "rsi_mean_reversion": rsi_mean_reversion,
     "ml_walk_forward": ml_walk_forward,
+    "ma_trend_long": ma_trend_long,
+    "golden_cross_trend_filter": golden_cross_trend_filter,
+    "rsi_dip_buy_trend": rsi_dip_buy_trend,
+    "ma_trend_vol_filter": ma_trend_vol_filter,
 }
 
 

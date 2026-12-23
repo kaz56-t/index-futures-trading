@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,16 +37,22 @@ def fetch_stooq() -> pd.DataFrame:
     return df
 
 
-def fetch_yahoo() -> pd.DataFrame:
+def fetch_yahoo(ticker: str = "^N225") -> pd.DataFrame:
     period1 = int(datetime(1985, 1, 1, tzinfo=timezone.utc).timestamp())
     period2 = int(datetime.now(timezone.utc).timestamp())
-    url = ("https://query1.finance.yahoo.com/v8/finance/chart/%5EN225"
-           f"?period1={period1}&period2={period2}&interval=1d")
+    url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
+           f"{urllib.parse.quote(ticker)}"
+           f"?period1={period1}&period2={period2}&interval=1d&events=div,split")
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=60) as r:
         payload = json.loads(r.read().decode("utf-8"))
     result = payload["chart"]["result"][0]
     quote = result["indicators"]["quote"][0]
+    # Adjusted close fixes ETF splits/dividends (e.g. 1306.T TOPIX proxy);
+    # for price indices it equals close.
+    adj = result["indicators"].get("adjclose", [{}])[0].get("adjclose")
+    if adj:
+        quote = {**quote, "close": adj}
     df = pd.DataFrame({
         "date": pd.to_datetime(result["timestamp"], unit="s", utc=True)
                   .tz_convert("Asia/Tokyo").tz_localize(None).normalize(),
@@ -72,24 +79,32 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
             .reset_index(drop=True))
     if df.empty:
         raise ValueError("no rows after cleaning")
-    # Sanity: Nikkei has been between ~7k (2009) and ~55k; flag wild values.
-    bad = df[(df["close"] < 3000) | (df["close"] > 100000)]
-    if len(bad):
-        raise ValueError(f"implausible closes: {bad.head().to_dict('records')}")
+    if (df["close"] <= 0).any():
+        raise ValueError("non-positive closes")
+    # Catch broken split adjustments (1306.T adjclose jumps 10x in 2026).
+    jump = df["close"].pct_change().abs().max()
+    if jump > 0.5:
+        raise ValueError(f"implausible daily jump {jump:.1%} - "
+                         "split adjustment may be broken")
     return df[["date", "open", "high", "low", "close", "volume"]]
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--source", choices=[*SOURCES, "auto"], default="auto")
+    ap.add_argument("--ticker", default="^N225",
+                    help="Yahoo ticker, e.g. ^N225, ^GSPC, 1306.T (TOPIX proxy)")
     ap.add_argument("--out", default="data/nikkei225_daily.csv")
     args = ap.parse_args()
 
-    order = ["stooq", "yahoo"] if args.source == "auto" else [args.source]
+    order = (["stooq", "yahoo"] if args.source == "auto"
+             and args.ticker == "^N225" else
+             ["yahoo"] if args.source == "auto" else [args.source])
     last_err: Exception | None = None
     for name in order:
         try:
-            df = clean(SOURCES[name]())
+            df = clean(fetch_yahoo(args.ticker) if name == "yahoo"
+                       else SOURCES[name]())
             break
         except Exception as e:  # noqa: BLE001 - report and try fallback
             print(f"{name}: FAILED ({e})")
