@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""
+Index-futures backtest prototype (daily bars first).
+
+Design rules that matter more than any strategy:
+- A signal computed from bar t is executed for bar t+1 onward (no look-ahead).
+- Every run charges commission + slippage; try slippage x2 before believing it.
+- Parameter selection is judged on out-of-sample / walk-forward results,
+  never on the in-sample best cell.
+- LLM output enters only as an offline signal CSV (date,signal). The engine
+  cannot tell whether the LLM saw the future; that discipline is on the
+  signal producer (see README: historical LLM backtests leak).
+
+Only pandas/numpy are required. ML is a small numpy logistic regression so
+the prototype runs anywhere; swap in sklearn/LightGBM behind the same
+walk-forward interface later.
+"""
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import math
+from dataclasses import dataclass, asdict
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+
+# ---------------------------------------------------------------- contracts
+@dataclass
+class Contract:
+    name: str = "nikkei225_micro"
+    multiplier: float = 10.0        # yen per index point, per contract
+    tick_size: float = 5.0          # index points
+    commission_yen: float = 11.0    # per contract, per side (check broker)
+    slippage_ticks: float = 1.0     # assumed, per side
+
+    @property
+    def cost_per_contract_side(self) -> float:
+        return self.commission_yen + self.slippage_ticks * self.tick_size * self.multiplier
+
+
+CONTRACTS = {
+    "nikkei225_micro": Contract("nikkei225_micro", 10, 5, 11),
+    "nikkei225_mini": Contract("nikkei225_mini", 100, 5, 38.5),
+    "nikkei225_large": Contract("nikkei225_large", 1000, 10, 275),
+    "topix_mini": Contract("topix_mini", 1000, 0.25, 41.8),
+}
+
+
+# ------------------------------------------------------------------- engine
+@dataclass
+class Config:
+    capital_yen: float = 500_000.0   # allocated risk capital, not margin
+    contracts: int = 1
+    bars_per_year: int = 245
+    allow_short: bool = True
+
+
+def run_backtest(df: pd.DataFrame, target: pd.Series,
+                 contract: Contract, cfg: Config) -> pd.DataFrame:
+    """target: desired position in {-1,0,1} decided at each bar's close."""
+    out = pd.DataFrame(index=df.index)
+    out["close"] = df["close"].astype(float)
+    tgt = target.reindex(df.index).fillna(0.0).clip(-1, 1)
+    if not cfg.allow_short:
+        tgt = tgt.clip(lower=0)
+    # Signal at close t -> held during t+1. This shift is the anti-lookahead.
+    out["position"] = tgt.shift(1).fillna(0.0)
+    price_change = out["close"].diff().fillna(0.0)
+    gross = out["position"] * price_change * contract.multiplier * cfg.contracts
+    turnover = out["position"].diff().abs().fillna(out["position"].abs())
+    costs = turnover * cfg.contracts * contract.cost_per_contract_side
+    out["pnl_yen"] = gross - costs
+    out["cost_yen"] = costs
+    out["equity_yen"] = cfg.capital_yen + out["pnl_yen"].cumsum()
+    return out
+
+
+def metrics(res: pd.DataFrame, cfg: Config) -> dict:
+    pnl = res["pnl_yen"]
+    equity = res["equity_yen"]
+    years = max(len(res) / cfg.bars_per_year, 1e-9)
+    total = float(pnl.sum())
+    daily_ret = pnl / cfg.capital_yen
+    sharpe = (float(daily_ret.mean() / daily_ret.std() * math.sqrt(cfg.bars_per_year))
+              if daily_ret.std() > 0 else 0.0)
+    drawdown = equity - equity.cummax()
+    # Entries = bars where a new non-zero position starts (incl. flips).
+    pos = res["position"]
+    entries = int(((pos != 0) & (pos != pos.shift(1).fillna(0))).sum())
+    # Round-trip-ish win rate on contiguous holding segments.
+    seg_id = (pos != pos.shift(1)).cumsum()
+    seg_pnl = pnl.groupby(seg_id).sum()
+    held = seg_pnl[pos.groupby(seg_id).first() != 0]
+    return {
+        "bars": int(len(res)),
+        "total_pnl_yen": round(total),
+        "return_on_capital_pct": round(100 * total / cfg.capital_yen, 2),
+        "annualised_pct_on_capital": round(100 * total / cfg.capital_yen / years, 2),
+        "sharpe_on_capital": round(sharpe, 2),
+        "max_drawdown_yen": round(float(drawdown.min())) if len(drawdown) else 0,
+        "max_drawdown_pct_of_capital": round(100 * float(drawdown.min()) / cfg.capital_yen, 2) if len(drawdown) else 0,
+        "entries": entries,
+        "segment_win_rate_pct": round(100 * float((held > 0).mean()), 1) if len(held) else None,
+        "exposure_pct": round(100 * float((pos != 0).mean()), 1),
+        "total_cost_yen": round(float(res["cost_yen"].sum())),
+    }
+
+
+# ---------------------------------------------------------------- strategies
+def golden_cross(df: pd.DataFrame, fast: int = 5, slow: int = 25,
+                 allow_short: bool = True) -> pd.Series:
+    close = df["close"].astype(float)
+    f, s = close.rolling(fast).mean(), close.rolling(slow).mean()
+    sig = pd.Series(np.where(f > s, 1.0, -1.0 if allow_short else 0.0), index=df.index)
+    sig[f.isna() | s.isna()] = 0.0
+    return sig
+
+
+def donchian(df: pd.DataFrame, lookback: int = 20,
+             allow_short: bool = True) -> pd.Series:
+    close = df["close"].astype(float)
+    hi = close.shift(1).rolling(lookback).max()
+    lo = close.shift(1).rolling(lookback).min()
+    sig = pd.Series(0.0, index=df.index)
+    sig[close > hi] = 1.0
+    if allow_short:
+        sig[close < lo] = -1.0
+    # Hold until opposite breakout (forward-fill last breakout state).
+    return sig.replace(0.0, np.nan).ffill().fillna(0.0)
+
+
+def rsi_mean_reversion(df: pd.DataFrame, period: int = 14,
+                       low: float = 30, high: float = 70) -> pd.Series:
+    close = df["close"].astype(float)
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(period).mean()
+    loss = (-delta.clip(upper=0)).rolling(period).mean()
+    rsi = 100 - 100 / (1 + gain / loss.replace(0, np.nan))
+    sig = pd.Series(0.0, index=df.index)
+    sig[rsi < low] = 1.0
+    sig[rsi > high] = -1.0
+    return sig
+
+
+def _features(df: pd.DataFrame) -> pd.DataFrame:
+    close = df["close"].astype(float)
+    ret = close.pct_change()
+    feats = pd.DataFrame(index=df.index)
+    for lag in (1, 5, 20):
+        feats[f"ret{lag}"] = close.pct_change(lag)
+    feats["ma_gap"] = close.rolling(5).mean() / close.rolling(25).mean() - 1
+    feats["vol20"] = ret.rolling(20).std()
+    feats["dist_high20"] = close / close.rolling(20).max() - 1
+    feats["dist_low20"] = close / close.rolling(20).min() - 1
+    return feats
+
+
+def _fit_logistic(X: np.ndarray, y: np.ndarray, l2: float = 1.0,
+                  iters: int = 300, lr: float = 0.1) -> np.ndarray:
+    w = np.zeros(X.shape[1] + 1)
+    Xb = np.hstack([X, np.ones((len(X), 1))])
+    for _ in range(iters):
+        p = 1 / (1 + np.exp(-Xb @ w))
+        grad = Xb.T @ (p - y) / len(y) + l2 / len(y) * np.r_[w[:-1], 0]
+        w -= lr * grad
+    return w
+
+
+def ml_walk_forward(df: pd.DataFrame, train_bars: int = 500,
+                    test_bars: int = 60, threshold: float = 0.55,
+                    allow_short: bool = True) -> pd.Series:
+    """Expanding-window walk-forward. Features at t predict t->t+1 sign.
+
+    Training rows whose label window touches the test block are dropped
+    (embargo of 1 bar here; widen it for multi-bar labels).
+    """
+    feats = _features(df)
+    label = (df["close"].shift(-1) > df["close"]).astype(float)
+    sig = pd.Series(0.0, index=df.index)
+    start = train_bars
+    while start < len(df):
+        end = min(start + test_bars, len(df))
+        train_idx = feats.index[: start - 1]          # embargo last bar
+        Xtr_df = feats.loc[train_idx].dropna()
+        ytr = label.loc[Xtr_df.index].to_numpy()
+        mu, sd = Xtr_df.mean(), Xtr_df.std().replace(0, 1)
+        Xtr = ((Xtr_df - mu) / sd).to_numpy()
+        w = _fit_logistic(Xtr, ytr)
+        Xte_df = feats.iloc[start:end]
+        ok = Xte_df.notna().all(axis=1)
+        if ok.any():
+            Xte = ((Xte_df[ok] - mu) / sd).to_numpy()
+            p = 1 / (1 + np.exp(-(np.hstack([Xte, np.ones((len(Xte), 1))]) @ w)))
+            block = pd.Series(0.0, index=Xte_df.index)
+            block.loc[Xte_df.index[ok]] = np.where(
+                p > threshold, 1.0,
+                np.where(p < 1 - threshold, -1.0 if allow_short else 0.0, 0.0))
+            sig.iloc[start:end] = block.to_numpy()
+        start = end
+    return sig
+
+
+def llm_signal(df: pd.DataFrame, signal_csv: str | Path,
+               threshold: float = 0.2) -> pd.Series:
+    """Signal CSV: date,signal[,confidence,model,prompt_version,...].
+
+    signal in [-1, 1], decided AFTER that date's close, using only
+    information available then. Extra columns are ignored by the engine
+    but should be kept for audit.
+    """
+    raw = pd.read_csv(signal_csv, parse_dates=["date"])
+    s = raw.set_index("date")["signal"].astype(float).clip(-1, 1)
+    aligned = s.reindex(df.index).fillna(0.0)
+    return pd.Series(np.where(aligned > threshold, 1.0,
+                              np.where(aligned < -threshold, -1.0, 0.0)),
+                     index=df.index)
+
+
+STRATEGIES = {
+    "golden_cross": golden_cross,
+    "donchian": donchian,
+    "rsi_mean_reversion": rsi_mean_reversion,
+    "ml_walk_forward": ml_walk_forward,
+}
+
+
+# ---------------------------------------------------------------------- data
+def load_csv(path: str | Path) -> pd.DataFrame:
+    df = pd.read_csv(path, parse_dates=["date"])
+    df = df.set_index("date").sort_index()
+    df.columns = [c.lower() for c in df.columns]
+    if "close" not in df.columns:
+        raise ValueError("CSV needs at least: date,close (open/high/low/volume optional)")
+    return df[~df.index.duplicated(keep="last")].dropna(subset=["close"])
+
+
+def synthetic_demo(bars: int = 1500, seed: int = 7) -> pd.DataFrame:
+    """Regime-switching random walk. For engine verification ONLY.
+
+    Any 'profit' here says nothing about Nikkei futures.
+    """
+    rng = np.random.default_rng(seed)
+    drift = np.repeat(rng.choice([-0.0006, 0.0, 0.0008], size=bars // 150 + 1), 150)[:bars]
+    rets = drift + rng.normal(0, 0.011, bars)
+    close = 50000 * np.exp(np.cumsum(rets))
+    idx = pd.bdate_range("2020-01-01", periods=bars)
+    return pd.DataFrame({"close": close}, index=idx)
+
+
+# --------------------------------------------------------------------- sweep
+def sweep_golden_cross(df: pd.DataFrame, contract: Contract, cfg: Config,
+                       fasts=(3, 5, 10, 20), slows=(25, 50, 75, 100, 200),
+                       oos_frac: float = 0.3) -> pd.DataFrame:
+    split = int(len(df) * (1 - oos_frac))
+    rows = []
+    for fast, slow in itertools.product(fasts, slows):
+        if fast >= slow:
+            continue
+        res = run_backtest(df, golden_cross(df, fast, slow, cfg.allow_short),
+                           contract, cfg)
+        is_m = metrics(res.iloc[:split], cfg)
+        oos_m = metrics(res.iloc[split:], cfg)
+        rows.append({"fast": fast, "slow": slow,
+                     "is_pnl_yen": is_m["total_pnl_yen"],
+                     "oos_pnl_yen": oos_m["total_pnl_yen"],
+                     "oos_sharpe": oos_m["sharpe_on_capital"],
+                     "oos_max_dd_yen": oos_m["max_drawdown_yen"],
+                     "oos_entries": oos_m["entries"],
+                     "oos_cost_yen": oos_m["total_cost_yen"]})
+    # Rank by OOS on purpose: ranking by IS is how overfitting happens.
+    return pd.DataFrame(rows).sort_values("oos_pnl_yen", ascending=False)
+
+
+# ----------------------------------------------------------------------- CLI
+def _contract_cfg(args) -> tuple[Contract, Config]:
+    c = CONTRACTS[args.contract]
+    c = Contract(c.name, c.multiplier, c.tick_size,
+                 args.commission if args.commission is not None else c.commission_yen,
+                 args.slippage_ticks)
+    cfg = Config(args.capital, args.contracts, args.bars_per_year,
+                 allow_short=not args.long_only)
+    return c, cfg
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("demo", "run", "sweep"):
+        p = sub.add_parser(name)
+        if name != "demo":
+            p.add_argument("--csv", required=True, help="date,close[,open,high,low,volume]")
+        p.add_argument("--contract", choices=CONTRACTS, default="nikkei225_micro")
+        p.add_argument("--capital", type=float, default=500_000)
+        p.add_argument("--contracts", type=int, default=1)
+        p.add_argument("--commission", type=float, default=None, help="yen/side/contract")
+        p.add_argument("--slippage-ticks", type=float, default=1.0)
+        p.add_argument("--bars-per-year", type=int, default=245)
+        p.add_argument("--long-only", action="store_true")
+        p.add_argument("--out", default="results")
+        if name == "run":
+            p.add_argument("--strategy", choices=[*STRATEGIES, "llm_signal"],
+                           default="golden_cross")
+            p.add_argument("--params", default="{}", help='JSON, e.g. {"fast":5,"slow":25}')
+            p.add_argument("--signal-csv", default=None, help="for llm_signal")
+    args = ap.parse_args()
+    contract, cfg = _contract_cfg(args)
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    df = synthetic_demo() if args.cmd == "demo" else load_csv(args.csv)
+    label = "SYNTHETIC DEMO (not market data)" if args.cmd == "demo" else args.csv
+
+    if args.cmd == "sweep":
+        table = sweep_golden_cross(df, contract, cfg)
+        table.to_csv(out_dir / "sweep_golden_cross.csv", index=False)
+        print(label)
+        print(table.to_string(index=False))
+        return
+
+    if args.cmd == "demo":
+        runs = {name: fn(df) for name, fn in STRATEGIES.items()}
+    else:
+        params = json.loads(args.params)
+        if args.strategy == "llm_signal":
+            if not args.signal_csv:
+                ap.error("--signal-csv is required for llm_signal")
+            runs = {"llm_signal": llm_signal(df, args.signal_csv, **params)}
+        else:
+            fn = STRATEGIES[args.strategy]
+            if "allow_short" in fn.__code__.co_varnames:
+                params.setdefault("allow_short", cfg.allow_short)
+            runs = {args.strategy: fn(df, **params)}
+
+    if args.cmd == "demo":
+        sweep_golden_cross(df, contract, cfg).to_csv(
+            out_dir / "sweep_golden_cross.csv", index=False)
+    report = {}
+    for name, target in runs.items():
+        res = run_backtest(df, target, contract, cfg)
+        res.to_csv(out_dir / f"{name}_daily.csv")
+        report[name] = metrics(res, cfg)
+    (out_dir / "report.json").write_text(
+        json.dumps({"data": label, "contract": asdict(contract),
+                    "config": asdict(cfg), "results": report},
+                   ensure_ascii=False, indent=2))
+    print(label)
+    for name, m in report.items():
+        print(f"\n{name}: {json.dumps(m, ensure_ascii=False)}")
+
+
+if __name__ == "__main__":
+    main()

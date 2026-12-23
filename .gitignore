@@ -1,0 +1,25 @@
+# 秘密情報（絶対にコミットしない）
+.env
+*.env
+config.local.*
+secrets/
+*.key
+*.pem
+
+# データ・ログ（有償データの生データ、約定履歴、残高）
+data/
+results/
+logs/
+*.csv
+!strategies/**/*.csv
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
