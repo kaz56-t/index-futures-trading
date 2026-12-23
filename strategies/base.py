@@ -15,6 +15,7 @@
   dict として取り出せるようにしておくと、実験記録に残せる。
 - 戦略は発注しない。枚数・損失上限・緊急停止はリスク管理側の仕事。
 """
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -55,7 +56,7 @@ class Strategy(ABC):
             raise ValueError("target_positions() の index は bars と同じであること")
         if target.isna().any():
             raise ValueError("target_positions() に NaN を含めないこと")
-        if not set(target.unique()) <= {-1, 0, 1, -1.0, 0.0, 1.0}:
+        if not set(target.unique()) <= {-1, 0, 1, -1.0}:
             raise ValueError("目標ポジションは -1 / 0 / +1 のみ")
         return target.astype(float)
 
