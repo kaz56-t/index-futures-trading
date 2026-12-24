@@ -12,6 +12,7 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  contents: write
 
 jobs:
   create-pr:
@@ -39,3 +40,4 @@ jobs:
             git log -1 --pretty=%b
           } > /tmp/pr-body.md
           gh pr create --base main --head "$BRANCH" --title "$title" --body-file /tmp/pr-body.md --assignee kaz56-t --reviewer kaz56-t
+          gh pr merge --auto --merge "$BRANCH"
