@@ -26,9 +26,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from dataclasses import dataclass, fields
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -62,6 +64,8 @@ class PaperConfig:
     max_contracts: int = 1
     daily_loss_limit_yen: float = 10_000.0
     kill_switch: bool = False
+    # 古い価格データで記録しない番人の許容幅（平日換算の遅れ日数）
+    stale_max_business_day_lag: int = 2
 
     def risk_config(self) -> RiskConfig:
         return RiskConfig(
@@ -87,6 +91,61 @@ class PaperConfig:
         if unknown:
             raise ValueError(f"未知の設定キー: {sorted(unknown)}")
         return cls(**data)
+
+
+class StaleDataError(ValueError):
+    """最新バーが古すぎる（取得元の更新停止など）ときに投げる。"""
+
+
+def _business_day_lag(latest: date, today: date) -> int:
+    """latest の翌日から today までに含まれる平日の数。
+
+    週末は数えない。例: 金曜バー→月曜実行は1、月曜バー→木曜実行は3。
+    """
+    lag = 0
+    day = latest
+    while day < today:
+        day += timedelta(days=1)
+        if day.weekday() < 5:
+            lag += 1
+    return lag
+
+
+def check_bar_freshness(
+    latest: date, today: date, max_business_day_lag: int = 2
+) -> int:
+    """最新バーが古すぎたら StaleDataError。戻り値は平日換算の遅れ日数。
+
+    許容幅を平日換算2日とする理由（更新遅れ1日＋祝日1日の余裕）:
+    - 取得元の更新が当日に間に合わない場合（前日バー）は通す
+    - 祝日明け初日に最新バーが祝日前の営業日でも通す
+      （例: 月曜祝日明けの火曜実行で最新バーが金曜 → 遅れ2日）
+    - 週末をまたいでも遅れは増えない
+    - 一方、数日止まったデータ（例: 月曜バーで木曜実行、遅れ3日）は止める
+    連休が続く場合（年末年始・ゴールデンウィーク明け等）は誤って
+    止まることがある。その場合は --allow-stale で明示的に通す。
+    """
+    if latest > today:
+        raise StaleDataError(
+            f"最新バー {latest.isoformat()} が実行日 {today.isoformat()} より未来。"
+            "日付のずれを疑うこと。記録しない"
+        )
+    lag = _business_day_lag(latest, today)
+    if lag > max_business_day_lag:
+        # 許容できる最古のバー日付
+        earliest = today
+        while _business_day_lag(earliest - timedelta(days=1), today) <= (
+            max_business_day_lag
+        ):
+            earliest -= timedelta(days=1)
+        raise StaleDataError(
+            f"価格データが古い: 最新バー {latest.isoformat()}、"
+            f"実行日 {today.isoformat()}、平日換算の遅れ {lag} 日"
+            f"（許容 {max_business_day_lag} 日、"
+            f"期待する最新バーは {earliest.isoformat()} 以降）。"
+            "古い判断をその日の記録として貯めないため、記録せず終了する"
+        )
+    return lag
 
 
 def load_records(record_path: str | Path) -> list[dict]:
@@ -140,15 +199,25 @@ def run_paper_day(
     record_path: str | Path = DEFAULT_RECORD_PATH,
     config: PaperConfig | None = None,
     strategy: Strategy | None = None,
+    today: date | None = None,
+    allow_stale: bool = False,
 ) -> dict:
     """最新バーの判断を1回分回して記録する。同じ日の再実行は冪等。
 
+    最新バーが古すぎる場合は StaleDataError で記録せずに止まる
+    （allow_stale=True で明示的に無効化できる。today はテスト用）。
     戻り値は記録した1件（既に記録済みの日なら既存の記録に
     skipped_duplicate=True を付けたもの）。
     """
     config = config or PaperConfig()
     strategy = strategy or config.strategy()
     bars = normalize_bars(bars)
+    if not allow_stale:
+        check_bar_freshness(
+            bars.index[-1].date(),
+            today or datetime.now(ZoneInfo("Asia/Tokyo")).date(),
+            config.stale_max_business_day_lag,
+        )
     bar_date = bars.index[-1].date().isoformat()
     close = float(bars["close"].iloc[-1])
 
@@ -337,6 +406,11 @@ def main() -> None:
         "--csv",
         help="価格CSV（date,close列）を使う。省略時はYahoo Financeから取得",
     )
+    run.add_argument(
+        "--allow-stale",
+        action="store_true",
+        help="古い価格データでも記録する（連休明け等、意図した場合のみ）",
+    )
 
     summ = sub.add_parser("summary", help="記録の集計を表示する")
     summ.add_argument("--record", default=DEFAULT_RECORD_PATH)
@@ -356,7 +430,13 @@ def main() -> None:
             if args.csv
             else fetch_bars(config.ticker)
         )
-        record = run_paper_day(bars, args.record, config)
+        try:
+            record = run_paper_day(
+                bars, args.record, config, allow_stale=args.allow_stale
+            )
+        except StaleDataError as e:
+            print(f"エラー: {e}", file=sys.stderr)
+            raise SystemExit(1) from e
         if record.get("skipped_duplicate"):
             print(f"{record['bar_date']} は記録済みのため何もしない")
         else:
