@@ -35,7 +35,7 @@ def _rising(n=40):
 
 
 def _run(bars, path):
-    """最新バーの日付を実行日として回す（番人を決定的に通す）。"""
+    """最新バーの日付を実行日として回す（データ鮮度チェックを決定的に通す）。"""
     last = pd.to_datetime(bars["date"]).max().date()
     return run_paper_day(bars, path, today=last)
 

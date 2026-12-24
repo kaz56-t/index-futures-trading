@@ -64,7 +64,7 @@ class PaperConfig:
     max_contracts: int = 1
     daily_loss_limit_yen: float = 10_000.0
     kill_switch: bool = False
-    # 古い価格データで記録しない番人の許容幅（平日換算の遅れ日数）
+    # 古い価格データで記録しないデータ鮮度チェックの許容幅（平日換算の遅れ日数）
     stale_max_business_day_lag: int = 2
 
     def risk_config(self) -> RiskConfig:
