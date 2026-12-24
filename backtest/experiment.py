@@ -125,7 +125,11 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
     contract_x2 = Contract(
         base.name, base.multiplier, base.tick_size, base.commission_yen, slip * 2
     )
-    cfg = Config(float(spec.get("capital_yen", 500_000)), int(spec.get("contracts", 1)))
+    cfg = Config(
+        float(spec.get("capital_yen", 500_000)),
+        int(spec.get("contracts", 1)),
+        max_target_abs=float(spec.get("max_target_abs", 1.0)),
+    )
     is_slice, oos_slices = split_masks(len(df), spec.get("split", {}))
 
     bh = run_backtest(df, pd.Series(1.0, index=df.index), contract, cfg)
@@ -177,6 +181,8 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
                 "bh_oos": {
                     "total_pnl_yen": bh_oos["total_pnl_yen"],
                     "sharpe_on_capital": bh_oos["sharpe_on_capital"],
+                    "max_drawdown_yen": bh_oos["max_drawdown_yen"],
+                    "total_cost_yen": bh_oos["total_cost_yen"],
                 },
                 "trades": trade_stats(trades),
                 "gates": gates,
