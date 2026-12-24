@@ -1,0 +1,37 @@
+{
+  "hypothesis": "実弾はマイクロ1枚から始める前提のため、基準1枚（0〜2枚の整数調整）でもボラティリティ調整の効果が残るかを確認する。枚数の刻みが粗くなる分、効果は弱まる可能性がある。基準2枚の実験と同じ4通りを回し、追加試行として数える。",
+  "capital_yen": 500000,
+  "contracts": 1,
+  "max_target_abs": 2.0,
+  "slippage_ticks": 1.0,
+  "split": {
+    "type": "walk_forward",
+    "folds": 5
+  },
+  "strategies": [
+    {
+      "name": "volatility_adjusted_long",
+      "params_grid": {
+        "vol_window": [
+          20,
+          60
+        ],
+        "exponent": [
+          0.5,
+          1.0
+        ],
+        "base_contracts": [
+          1
+        ]
+      }
+    }
+  ],
+  "name": "volatility-adjustment-nikkei225-base1",
+  "contract": "nikkei225_micro",
+  "data": {
+    "csv": "data/nikkei225_daily.csv",
+    "source": "yahoo ^N225 daily",
+    "start": "2000-01-01",
+    "end": null
+  }
+}

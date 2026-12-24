@@ -69,15 +69,29 @@ class Config:
     contracts: int = 1
     bars_per_year: int = 245
     allow_short: bool = True
+    # Target position is a multiple of `contracts`. The default keeps the
+    # historical {-1, 0, +1} behaviour; sizing strategies (e.g. volatility
+    # adjustment) opt in to a larger cap explicitly.
+    max_target_abs: float = 1.0
 
 
 def run_backtest(
     df: pd.DataFrame, target: pd.Series, contract: Contract, cfg: Config
 ) -> pd.DataFrame:
-    """target: desired position in {-1,0,1} decided at each bar's close."""
+    """target: desired position multiple decided at each bar's close.
+
+    Direction strategies use {-1, 0, +1}; sizing strategies may use
+    fractional / larger multiples up to ``cfg.max_target_abs``. The held
+    contract count is ``position * cfg.contracts`` and costs scale with
+    the change in contract count.
+    """
     out = pd.DataFrame(index=df.index)
     out["close"] = df["close"].astype(float)
-    tgt = target.reindex(df.index).fillna(0.0).clip(-1, 1)
+    tgt = (
+        target.reindex(df.index)
+        .fillna(0.0)
+        .clip(-cfg.max_target_abs, cfg.max_target_abs)
+    )
     if not cfg.allow_short:
         tgt = tgt.clip(lower=0)
     # Signal at close t -> held during t+1. This shift is the anti-lookahead.
@@ -129,6 +143,14 @@ def metrics(res: pd.DataFrame, cfg: Config) -> dict:
         else None,
         "exposure_pct": round(100 * float((pos != 0).mean()), 1),
         "total_cost_yen": round(float(res["cost_yen"].sum())),
+        # Sizing diagnostics: position is a multiple of cfg.contracts.
+        "avg_contracts": round(float(pos.abs().mean() * cfg.contracts), 2),
+        "max_contracts": round(float(pos.abs().max() * cfg.contracts), 2)
+        if len(pos)
+        else 0,
+        "turnover_contracts": round(
+            float(pos.diff().abs().fillna(pos.abs()).sum() * cfg.contracts), 1
+        ),
     }
 
 
@@ -330,6 +352,49 @@ def ma_trend_vol_filter(
     return sig
 
 
+def volatility_adjusted_long(
+    df: pd.DataFrame,
+    vol_window: int = 20,
+    exponent: float = 1.0,
+    base_contracts: int = 2,
+    max_multiple: float = 2.0,
+    ref_window: int = 250,
+    rebalance: str = "monthly",
+) -> pd.Series:
+    """Buy-and-hold with volatility-based position sizing (long only).
+
+    The desired contract count is
+    ``round(base_contracts * clip((ref_vol / vol) ** exponent, 0, max_multiple))``
+    where ``vol`` is the realised volatility of daily returns over
+    ``vol_window`` bars and ``ref_vol`` its trailing ``ref_window``-bar
+    median (both known at the bar close; no look-ahead). The returned
+    target is a multiple of the base position, so with
+    ``Config(contracts=base_contracts, max_target_abs=max_multiple)``
+    the held count is an integer number of contracts and buy-and-hold
+    (target 1) holds exactly ``base_contracts``.
+
+    ``exponent=1`` is plain volatility targeting; ``0.5`` reacts half
+    as strongly. ``rebalance="monthly"`` only revises the count at
+    month-end closes (the Moreira-Muir style monthly adjustment),
+    which keeps turnover and therefore costs low; ``"daily"`` revises
+    every bar.
+    """
+    if rebalance not in ("monthly", "daily"):
+        raise ValueError(f"unknown rebalance: {rebalance}")
+    close = df["close"].astype(float)
+    vol = close.pct_change().rolling(vol_window).std()
+    ref_vol = vol.rolling(ref_window).median()
+    ratio = (ref_vol / vol.replace(0, np.nan)) ** exponent
+    contracts = (base_contracts * ratio.clip(lower=0, upper=max_multiple)).round()
+    target = (contracts / base_contracts).where(ref_vol.notna() & vol.notna(), 0.0)
+    if rebalance == "monthly":
+        # Keep only month-end decisions, carry them through the next month.
+        month = pd.Series(df.index.to_period("M"), index=df.index)
+        is_month_end = month != month.shift(-1)
+        target = target.where(is_month_end).ffill().fillna(0.0)
+    return target.astype(float)
+
+
 STRATEGIES = {
     "golden_cross": golden_cross,
     "donchian": donchian,
@@ -339,6 +404,7 @@ STRATEGIES = {
     "golden_cross_trend_filter": golden_cross_trend_filter,
     "rsi_dip_buy_trend": rsi_dip_buy_trend,
     "ma_trend_vol_filter": ma_trend_vol_filter,
+    "volatility_adjusted_long": volatility_adjusted_long,
 }
 
 

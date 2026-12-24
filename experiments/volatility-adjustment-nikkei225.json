@@ -1,0 +1,34 @@
+{
+  "hypothesis": "方向は当てず、買い持ちの枚数だけを直近の荒さで調整する。荒さは方向より持続しやすく、荒い時期は下落と大きな損失が集中しやすいため、荒い時期に枚数を減らし穏やかな時期に増やすと、買い持ちよりリスク調整後（Sharpe）で良くなり、最大ドローダウンも小さくなるはず（Moreira-Muir型）。一方で後続研究では実時間運用で改善が確認できない例もあり、V字反転の取り逃しが上回れば買い持ちに負ける。グリッドは事前に4通り/指数へ限定: 荒さの測定期間20/60日 × 調整の強さ指数1.0（素直なボラ調整）/0.5（半分の強さ）。基準2枚・上限4枚・下限0枚の整数枚数、見直しは月末のみ（取引回数を抑える）。同じ4通りが他指数でも再現すれば偶然の可能性が下がる。",
+  "capital_yen": 500000,
+  "contracts": 2,
+  "max_target_abs": 2.0,
+  "slippage_ticks": 1.0,
+  "split": {
+    "type": "walk_forward",
+    "folds": 5
+  },
+  "strategies": [
+    {
+      "name": "volatility_adjusted_long",
+      "params_grid": {
+        "vol_window": [
+          20,
+          60
+        ],
+        "exponent": [
+          0.5,
+          1.0
+        ]
+      }
+    }
+  ],
+  "name": "volatility-adjustment-nikkei225",
+  "contract": "nikkei225_micro",
+  "data": {
+    "csv": "data/nikkei225_daily.csv",
+    "source": "yahoo ^N225 daily",
+    "start": "2000-01-01",
+    "end": null
+  }
+}
