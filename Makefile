@@ -1,15 +1,15 @@
 .PHONY: ci lint format test
 
-# CI と同じ内容をローカルで全部回す
+# CI と同じ内容をローカルで全部回す（初回は uv sync で依存を入れる）
 ci: lint test
 
 lint:
-	ruff check .
-	ruff format --check .
+	uv run ruff check .
+	uv run ruff format --check .
 
 format:
-	ruff check --fix .
-	ruff format .
+	uv run ruff check --fix .
+	uv run ruff format .
 
 test:
-	pytest -q
+	uv run pytest -q
