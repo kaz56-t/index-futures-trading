@@ -86,3 +86,41 @@ def test_monthly_rebalance_only_changes_at_month_ends():
     month = pd.Series(df.index.to_period("M"), index=df.index)
     month_ends = set(df.index[month != month.shift(-1)])
     assert all(d in month_ends or d == df.index[0] for d in changed)
+
+
+def test_next_open_execution_gap_belongs_to_old_position():
+    idx = pd.bdate_range("2020-01-01", periods=4)
+    df = pd.DataFrame(
+        {
+            "open": [100.0, 105.0, 120.0, 110.0],
+            "close": [100.0, 110.0, 110.0, 110.0],
+        },
+        index=idx,
+    )
+    contract = CONTRACTS["nikkei225_micro"]  # 10 yen/pt, 61 yen/side
+    cfg = Config(contracts=1, execution="next_open")
+    # Long decided at close 0, flat decided at close 2.
+    target = pd.Series([1.0, 1.0, 0.0, 0.0], index=idx)
+    res = run_backtest(df, target, contract, cfg)
+    # Bar1: filled at open 105, earns open->close +5pt, entry cost 61.
+    assert res["pnl_yen"].iloc[1] == 50 - 61
+    # Bar2: gap 110->120 and open->close -10 cancel out, no cost.
+    assert res["pnl_yen"].iloc[2] == 0
+    # Bar3: exit filled at open 110; gap 110->110 is zero, exit cost 61.
+    assert res["pnl_yen"].iloc[3] == -61
+
+
+def test_next_open_requires_open_column():
+    df = _df([100.0, 101.0])
+    target = pd.Series([1.0, 1.0], index=df.index)
+    try:
+        run_backtest(
+            df,
+            target,
+            CONTRACTS["nikkei225_micro"],
+            Config(execution="next_open"),
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError without open column")

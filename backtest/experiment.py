@@ -129,6 +129,7 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
         float(spec.get("capital_yen", 500_000)),
         int(spec.get("contracts", 1)),
         max_target_abs=float(spec.get("max_target_abs", 1.0)),
+        execution=str(spec.get("execution", "close")),
     )
     is_slice, oos_slices = split_masks(len(df), spec.get("split", {}))
 
@@ -157,7 +158,7 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
                 "survives_slippage_x2": oos_x2["total_pnl_yen"] > 0,
             }
             trial_key = json.dumps(
-                [spec["name"], name, p, data, spec.get("split")],
+                [spec["name"], name, p, data, spec.get("split"), cfg.execution],
                 sort_keys=True,
                 ensure_ascii=False,
             )
@@ -175,6 +176,7 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
                 "strategy": name,
                 "params": p,
                 "slippage_ticks": slip,
+                "execution": cfg.execution,
                 "is": is_m,
                 "oos": oos_m,
                 "oos_slippage_x2_pnl_yen": oos_x2["total_pnl_yen"],
