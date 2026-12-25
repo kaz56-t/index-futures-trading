@@ -99,7 +99,7 @@ https://225labo.com/modules/download/ （ラージ cid=2、mini cid=3、
 
 取り込みは `backtest/import_225labo.py`（新旧両対応、複数年の結合・
 重複除去・異常値チェック付き）。年別ファイルをフォルダに集めて
-`python3 backtest/import_225labo.py <フォルダ>` で
+`uv run python backtest/import_225labo.py <フォルダ>` で
 `data/225labo/n225_daily.csv` と `n225_1m/5m/15m/60m.csv` を作る
 （timestampは実際の暦日時、夜間は前取引日に戻す）。
 全期間（2001〜2011年 xls 11ファイル＋2012〜2026年 zip 15ファイル）
@@ -269,7 +269,7 @@ Yahoo `NIY=F`（CME円建て日経先物）の5分足・15分足・60分足を�
   - timestamp で重複排除（新しい取得が勝つ）するため再実行は冪等。
     毎回全期間を取り直すので、数日サボっても60日窓の中なら自己修復する。
     末尾の形成中バーは次回実行で上書きされる。
-  - CLI: `python3 backtest/fetch_intraday.py [--intervals 5m,15m,60m]
+  - CLI: `uv run python backtest/fetch_intraday.py [--intervals 5m,15m,60m]
     [--out-dir data/intraday]`。足種別ごとに取得数・追加数・総数・期間を表示。
   - パース／マージは純粋関数に分離し、`tests/test_fetch_intraday.py`
     （unittest、ネットワークなし、13件）で検証済み。
@@ -306,7 +306,7 @@ Yahoo `NIY=F`（CME円建て日経先物）の5分足・15分足・60分足を�
 
 ```bash
 cd ~/workspace/index-futures-trading
-python3 backtest/fetch_intraday.py
+uv run python backtest/fetch_intraday.py
 ```
 
 1日1回で十分（60日窓があるので数日の欠測は自己修復する）。

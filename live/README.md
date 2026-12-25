@@ -24,9 +24,9 @@ kabuステーションAPIへの接続はフェーズ2（実機が必要）。
 
 リポジトリのルートから:
 
-    python3 -m live.paper run        # 今日の分を1回回して記録
-    python3 -m live.paper summary    # 想定損益・建玉・取引回数の集計
-    python3 -m live.paper actual --date 2026-12-24 --price 60125
+    uv run python -m live.paper run        # 今日の分を1回回して記録
+    uv run python -m live.paper summary    # 想定損益・建玉・取引回数の集計
+    uv run python -m live.paper actual --date 2026-12-24 --price 60125
                                      # 実際の約定価格を後から記録
 
 - 記録は `results/paper_trading.jsonl` に追記される（gitignore対象）。

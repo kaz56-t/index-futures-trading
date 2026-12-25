@@ -64,9 +64,9 @@ description: 指数先物の戦略研究の改善ループを回す手順。手�
 ### c. 実験ループを実行する
 
 ```bash
-python3 backtest/fetch_data.py        # データ取得（初回・更新時のみ）
-python3 backtest/experiment.py run experiments/<name>.json
-python3 backtest/experiment.py summary --top 20
+uv run python backtest/fetch_data.py        # データ取得（初回・更新時のみ）
+uv run python backtest/experiment.py run experiments/<name>.json
+uv run python backtest/experiment.py summary --top 20
 ```
 
 - 全試行は `results/experiment_registry.jsonl`（gitignore）に追記され、

@@ -1,3 +1,27 @@
+[project]
+name = "index-futures-trading"
+version = "0.1.0"
+description = "株価指数先物の自動取引（バックテストと発注コード）"
+requires-python = ">=3.12"
+dependencies = [
+    "matplotlib",
+    "numpy",
+    "openpyxl",
+    "pandas",
+    "xlrd",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+# パッケージとして配布・インストールするものではないので、
+# uv sync は依存だけを入れる
+[tool.uv]
+package = false
+
 [tool.ruff]
 target-version = "py312"
 line-length = 88

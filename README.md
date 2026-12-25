@@ -3,6 +3,16 @@
 株価指数先物（日経225マイクロ先物など）の自動取引のための、
 バックテストと発注コードを管理する private リポジトリ。
 
+## セットアップ
+
+Python環境は [uv](https://docs.astral.sh/uv/) で管理する。
+uv を入れたら、リポジトリのルートで:
+
+    uv sync                 # 依存を .venv に入れる（初回のみ）
+    make ci                 # lint + テスト
+    uv run python -m live.paper run        # ペーパートレード日次記録
+    uv run python backtest/import_225labo.py <フォルダ>   # 225Labo取り込み
+
 ## 構成
 
 - `backtest/` — バックテスト基盤。戦略は共通インターフェース
@@ -27,8 +37,9 @@
 - 変更は branch + PR 経由。`main` への直接 push はしない
   （`feat/**` `fix/**` `docs/**` `chore/**` ブランチは Actions が PR を自動作成）
 - テストをちゃんと書く。CI（ruff の lint / format チェック + pytest）は
-  GitHub Actions とローカルの両方で回す。ローカルは `make ci`
-  （初回のみ `pip install -r requirements-dev.txt`）。整形は `make format`。
+  GitHub Actions とローカルの両方で回す。Python環境は uv で管理する
+  （初回のみ `uv sync` で依存を入れる。実行は `uv run ...`）。
+  ローカルは `make ci`、整形は `make format`。
   CI が通った PR は自動マージの対象にする
 - 実発注の前に必ず検証環境（kabuステーションAPI ポート18081）と
   ペーパートレードを通す
