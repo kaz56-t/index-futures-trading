@@ -414,10 +414,91 @@ def volatility_adjusted_long(
     return target.astype(float)
 
 
+def vwap_deviation(
+    df: pd.DataFrame, band_pct: float = 0.15, allow_short: bool = True
+) -> pd.Series:
+    """Intraday mean reversion against the session VWAP.
+
+    Assumes a daytime-only frame (one session per calendar date, as
+    produced by the experiment loop's ``daytime_only`` filter). VWAP is
+    the cumulative volume-weighted typical price within each date.
+    Enter long when the close is ``band_pct`` percent below VWAP and
+    short when it is that far above; exit when the close crosses back
+    through VWAP. State resets at each date change, so nothing is
+    carried overnight by the strategy itself.
+    """
+    close = df["close"].astype(float)
+    typical = (df["high"].astype(float) + df["low"].astype(float) + close) / 3.0
+    volume = (
+        df["volume"].astype(float).fillna(0.0)
+        if "volume" in df.columns
+        else pd.Series(0.0, index=df.index)
+    )
+    dates = pd.Series(df.index.date, index=df.index)
+    cum_pv = (typical * volume).groupby(dates).cumsum()
+    cum_v = volume.groupby(dates).cumsum()
+    vwap = (cum_pv / cum_v.replace(0, np.nan)).fillna(close)
+    band = band_pct / 100.0
+    state, out = 0.0, np.zeros(len(df))
+    prev_date = None
+    for i, (date, c, v) in enumerate(zip(dates, close, vwap, strict=True)):
+        if date != prev_date:
+            state, prev_date = 0.0, date
+        if state == 0.0:
+            if c < v * (1 - band):
+                state = 1.0
+            elif c > v * (1 + band):
+                state = -1.0 if allow_short else 0.0
+        elif state == 1.0 and c >= v:
+            state = 0.0
+        elif state == -1.0 and c <= v:
+            state = 0.0
+        out[i] = state
+    return pd.Series(out, index=df.index)
+
+
+def opening_range_breakout(
+    df: pd.DataFrame, range_bars: int = 6, allow_short: bool = True
+) -> pd.Series:
+    """Breakout of the first ``range_bars`` bars of each session.
+
+    Assumes a daytime-only frame (one session per calendar date).
+    No position while the opening range forms; a close above the
+    range high goes long, below the range low goes short (or flat
+    when ``allow_short=False``), and the position flips only on an
+    opposite breakout. State resets at each date change, so at most
+    a handful of decisions happen per day.
+    """
+    close = df["close"].astype(float)
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    dates = df.index.date
+    state, out = 0.0, np.zeros(len(df))
+    prev_date, bar_in_day = None, 0
+    range_high, range_low = -np.inf, np.inf
+    for i, (date, c, h, low_i) in enumerate(zip(dates, close, high, low, strict=True)):
+        if date != prev_date:
+            state, prev_date, bar_in_day = 0.0, date, 0
+            range_high, range_low = -np.inf, np.inf
+        if bar_in_day < range_bars:
+            range_high = max(range_high, h)
+            range_low = min(range_low, low_i)
+            state = 0.0
+        elif c > range_high:
+            state = 1.0
+        elif c < range_low:
+            state = -1.0 if allow_short else 0.0
+        out[i] = state
+        bar_in_day += 1
+    return pd.Series(out, index=df.index)
+
+
 STRATEGIES = {
     "golden_cross": golden_cross,
     "donchian": donchian,
     "rsi_mean_reversion": rsi_mean_reversion,
+    "vwap_deviation": vwap_deviation,
+    "opening_range_breakout": opening_range_breakout,
     "ml_walk_forward": ml_walk_forward,
     "ma_trend_long": ma_trend_long,
     "golden_cross_trend_filter": golden_cross_trend_filter,
@@ -429,8 +510,10 @@ STRATEGIES = {
 
 # ---------------------------------------------------------------------- data
 def load_csv(path: str | Path) -> pd.DataFrame:
-    df = pd.read_csv(path, parse_dates=["date"])
-    df = df.set_index("date").sort_index()
+    header = pd.read_csv(path, nrows=0).columns
+    time_col = "timestamp" if "timestamp" in header else "date"
+    df = pd.read_csv(path, parse_dates=[time_col])
+    df = df.set_index(time_col).sort_index()
     df.columns = [c.lower() for c in df.columns]
     if "close" not in df.columns:
         raise ValueError(

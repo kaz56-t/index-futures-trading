@@ -1,0 +1,79 @@
+{
+  "hypothesis": "日中のみ・大引け前手仕舞いの分足戦略は、1日数回〜十数回の判断が起きて見ていて動きがあり、マイクロ1枚・片道61円のコスト（入場料）を引いても大きく負け続けないはず、というのが検証したい仮説。評価軸は利益最大化ではなく(a)取引頻度 (b)コスト込みで破綻しないこと (c)買い持ちに近いか上回ること、の順。トレンド系（ゴールデンクロス/Donchian/寄り付きレンジブレイク）は日中の方向の持続を、逆張り系（RSI/VWAP乖離）は日中の行き過ぎの戻りを狙う。パラメータは事前に各手法2通りへ限定し、結果を見てから増やさない。",
+  "contract": "nikkei225_micro",
+  "capital_yen": 500000,
+  "contracts": 1,
+  "slippage_ticks": 1.0,
+  "execution": "next_open",
+  "daytime_only": true,
+  "split": {
+    "type": "walk_forward",
+    "folds": 5
+  },
+  "name": "intraday-5m-daytime",
+  "bars_per_year": 17439,
+  "data": {
+    "csv": "data/225labo/n225_5m.csv",
+    "source": "225Labo Nikkei225 futures 5m (daytime session only, flat before close)",
+    "start": "2001-01-01",
+    "end": "2026-12-24"
+  },
+  "strategies": [
+    {
+      "name": "golden_cross",
+      "params_grid": {
+        "fast": [
+          6,
+          12
+        ],
+        "slow": [
+          36
+        ]
+      }
+    },
+    {
+      "name": "donchian",
+      "params_grid": {
+        "lookback": [
+          24,
+          48
+        ]
+      }
+    },
+    {
+      "name": "rsi_mean_reversion",
+      "params_grid": {
+        "period": [
+          14
+        ],
+        "low": [
+          30,
+          35
+        ],
+        "high": [
+          70,
+          65
+        ]
+      }
+    },
+    {
+      "name": "vwap_deviation",
+      "params_grid": {
+        "band_pct": [
+          0.1,
+          0.2
+        ]
+      }
+    },
+    {
+      "name": "opening_range_breakout",
+      "params_grid": {
+        "range_bars": [
+          6,
+          12
+        ]
+      }
+    }
+  ],
+  "flat_last_bars": 2
+}

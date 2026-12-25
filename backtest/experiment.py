@@ -14,7 +14,12 @@ Spec (JSON, see experiments/*.json):
   "data": {"csv": "data/nikkei225_daily.csv", "source": "yahoo ^N225",
            "start": "2000-01-01", "end": null},
   "contract": "nikkei225_micro", "capital_yen": 500000, "contracts": 1,
-  "slippage_ticks": 1.0,
+  "slippage_ticks": 1.0, "execution": "close" | "next_open",
+  "bars_per_year": 245,          // Sharpe annualisation (intraday: bars/yr)
+  "daytime_only": false,         // keep 08:45-15:45 JST bars only
+  "flat_last_bars": 2,           // force target 0 on the last N bars of
+                                 // each date (session end moved over the
+                                 // years, so a clock time would not work)
   "split": {"type": "is_oos", "oos_frac": 0.4}
            | {"type": "walk_forward", "folds": 5},
   "strategies": [
@@ -94,6 +99,40 @@ def split_masks(n: int, split: dict) -> tuple[slice, list[slice]]:
     return slice(0, cut), [slice(cut, n)]
 
 
+def _jst_times(index: pd.DatetimeIndex) -> pd.Series:
+    """Bar start times as 'HH:MM' strings in Asia/Tokyo."""
+    idx = index.tz_convert("Asia/Tokyo") if index.tz is not None else index
+    return pd.Series(idx.strftime("%H:%M"), index=index)
+
+
+def daytime_only(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep daytime-session bars (08:45 <= start < 15:45 JST).
+
+    Covers every historical daytime session (2001: 09:00-15:10 through
+    the current 08:45-15:45) and drops the evening/night session.
+    Overnight gaps remain visible to the engine as prev-close ->
+    next-open jumps, so buy-and-hold still earns the night move while
+    a strategy forced flat before the close does not.
+    """
+    times = _jst_times(df.index)
+    return df[(times >= "08:45") & (times < "15:45")]
+
+
+def apply_flat_last_bars(target: pd.Series, flat_last_bars: int) -> pd.Series:
+    """Force the target to 0 on the last ``flat_last_bars`` bars per date.
+
+    The daytime session end moved over the years (15:10 -> 15:15 ->
+    15:45), so a fixed clock time would silently stop flattening in
+    older data; counting bars from each date's end does not. The
+    engine holds target[t] during bar t+1 (filled at its open with
+    execution="next_open"), so with ``flat_last_bars=2`` the position
+    is flat during the last bar and nothing is carried overnight.
+    """
+    dates = pd.Series(target.index.date, index=target.index)
+    rank_from_end = dates.groupby(dates).cumcount(ascending=False)
+    return target.where(rank_from_end >= flat_last_bars, 0.0)
+
+
 def slice_metrics(res: pd.DataFrame, slices: list[slice], cfg: Config) -> dict:
     """Metrics over concatenated slices (walk-forward OOS blocks)."""
     pnl = pd.concat([res["pnl_yen"].iloc[s] for s in slices])
@@ -117,6 +156,8 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
         df = df[df.index >= data["start"]]
     if data.get("end"):
         df = df[df.index <= data["end"]]
+    if spec.get("daytime_only"):
+        df = daytime_only(df)
     base = CONTRACTS[spec.get("contract", "nikkei225_micro")]
     slip = float(spec.get("slippage_ticks", 1.0))
     contract = Contract(
@@ -128,6 +169,7 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
     cfg = Config(
         float(spec.get("capital_yen", 500_000)),
         int(spec.get("contracts", 1)),
+        bars_per_year=int(spec.get("bars_per_year", 245)),
         max_target_abs=float(spec.get("max_target_abs", 1.0)),
         execution=str(spec.get("execution", "close")),
     )
@@ -145,6 +187,8 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
             if "allow_short" in fn.__code__.co_varnames:
                 p.setdefault("allow_short", True)
             target = fn(df, **p)
+            if spec.get("flat_last_bars"):
+                target = apply_flat_last_bars(target, int(spec["flat_last_bars"]))
             res = run_backtest(df, target, contract, cfg)
             res_x2 = run_backtest(df, target, contract_x2, cfg)
             is_m = slice_metrics(res, [is_slice], cfg)
@@ -157,8 +201,22 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
                 > bh_oos["sharpe_on_capital"],
                 "survives_slippage_x2": oos_x2["total_pnl_yen"] > 0,
             }
+            oos_index = df.index[
+                [i for s in oos_slices for i in range(s.start, s.stop)]
+            ]
+            oos_days = int(pd.Series(oos_index.date).nunique())
             trial_key = json.dumps(
-                [spec["name"], name, p, data, spec.get("split"), cfg.execution],
+                [
+                    spec["name"],
+                    name,
+                    p,
+                    data,
+                    spec.get("split"),
+                    cfg.execution,
+                    spec.get("daytime_only"),
+                    spec.get("flat_last_bars"),
+                    cfg.bars_per_year,
+                ],
                 sort_keys=True,
                 ensure_ascii=False,
             )
@@ -179,6 +237,16 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
                 "execution": cfg.execution,
                 "is": is_m,
                 "oos": oos_m,
+                "oos_days": oos_days,
+                "oos_entries_per_day": round(oos_m["entries"] / oos_days, 2)
+                if oos_days
+                else None,
+                "oos_cost_per_day_yen": round(oos_m["total_cost_yen"] / oos_days)
+                if oos_days
+                else None,
+                "oos_pnl_per_day_yen": round(oos_m["total_pnl_yen"] / oos_days)
+                if oos_days
+                else None,
                 "oos_slippage_x2_pnl_yen": oos_x2["total_pnl_yen"],
                 "bh_oos": {
                     "total_pnl_yen": bh_oos["total_pnl_yen"],
