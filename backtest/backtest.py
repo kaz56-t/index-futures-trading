@@ -73,6 +73,10 @@ class Config:
     # historical {-1, 0, +1} behaviour; sizing strategies (e.g. volatility
     # adjustment) opt in to a larger cap explicitly.
     max_target_abs: float = 1.0
+    # "close": signal at close t is filled at that same close (optimistic;
+    # the historical assumption). "next_open": filled at bar t+1's open,
+    # so the overnight gap close t -> open t+1 accrues to the old position.
+    execution: str = "close"
 
 
 def run_backtest(
@@ -96,8 +100,23 @@ def run_backtest(
         tgt = tgt.clip(lower=0)
     # Signal at close t -> held during t+1. This shift is the anti-lookahead.
     out["position"] = tgt.shift(1).fillna(0.0)
-    price_change = out["close"].diff().fillna(0.0)
-    gross = out["position"] * price_change * contract.multiplier * cfg.contracts
+    if cfg.execution == "close":
+        price_change = out["close"].diff().fillna(0.0)
+        gross = out["position"] * price_change
+    elif cfg.execution == "next_open":
+        if "open" not in df.columns:
+            raise ValueError("execution='next_open' needs an open column")
+        open_ = df["open"].astype(float)
+        out["open"] = open_
+        # Gap from previous close to this open belongs to the position
+        # held before the fill; open->close belongs to the new position.
+        prev_position = out["position"].shift(1).fillna(0.0)
+        gap = (open_ - out["close"].shift(1)).fillna(0.0)
+        intraday = out["close"] - open_
+        gross = prev_position * gap + out["position"] * intraday
+    else:
+        raise ValueError(f"unknown execution: {cfg.execution}")
+    gross = gross * contract.multiplier * cfg.contracts
     turnover = out["position"].diff().abs().fillna(out["position"].abs())
     costs = turnover * cfg.contracts * contract.cost_per_contract_side
     out["pnl_yen"] = gross - costs

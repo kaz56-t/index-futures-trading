@@ -1,0 +1,35 @@
+{
+  "hypothesis": "再検証（再最適化ではない）: 指数終値ベースでゲート通過したボラティリティ調整（測定期間20/60日×強さ0.5/1.0、基準2枚・上限4枚・月末見直し）が、225Labo日経225先物実データ（取引日日足、夜間込みつなぎ足）でも同一条件・同一OOS分割で買い持ちを上回るか。約定は翌取引日の寄り付き（取引日日足の始値=夜間セッション開始）に現実化し、終値約定との差を見る。",
+  "capital_yen": 500000,
+  "contracts": 2,
+  "max_target_abs": 2.0,
+  "slippage_ticks": 1.0,
+  "split": {
+    "type": "walk_forward",
+    "folds": 5
+  },
+  "strategies": [
+    {
+      "name": "volatility_adjusted_long",
+      "params_grid": {
+        "vol_window": [
+          20,
+          60
+        ],
+        "exponent": [
+          0.5,
+          1.0
+        ]
+      }
+    }
+  ],
+  "name": "volatility-adjustment-nikkei225-futures-next-open",
+  "contract": "nikkei225_micro",
+  "data": {
+    "csv": "data/225labo/n225_daily.csv",
+    "source": "225Labo Nikkei225 futures daily (trading-day, night session included)",
+    "start": "2000-01-01",
+    "end": "2026-12-23"
+  },
+  "execution": "next_open"
+}
