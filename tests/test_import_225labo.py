@@ -104,3 +104,80 @@ def test_old_format_split_sheets_and_evening_same_day(tmp_path):
         datetime(2009, 1, 5, 20, 0),  # 夕場は前日に戻さない
         datetime(2009, 1, 6, 9, 0),
     ]
+
+
+def test_zip_containing_xls(tmp_path, monkeypatch):
+    # 2012〜2015年分は zip の中に xls が入っている
+    import import_225labo
+
+    class FakeSheet:
+        nrows = 2
+
+        def row_values(self, i):
+            if i == 0:
+                return ["日付", "時間", 1, 1, 1, 1, 0]
+            return [
+                datetime(2012, 1, 4),
+                datetime(2012, 1, 4, 9, 0),
+                8500,
+                8510,
+                8490,
+                8500,
+                10,
+            ]
+
+        def cell_type(self, i, c):
+            return 1
+
+    class FakeBook:
+        datemode = 0
+
+        def sheet_names(self):
+            return ["1min"]
+
+        def sheet_by_name(self, name):
+            return FakeSheet()
+
+        def unload_sheet(self, name):
+            pass
+
+    seen = {}
+
+    def fake_open(path=None, file_contents=None, on_demand=False):
+        seen["file_contents"] = file_contents
+        return FakeBook()
+
+    monkeypatch.setattr(import_225labo.xlrd, "open_workbook", fake_open)
+    zpath = tmp_path / "N225f_2012.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("N225f_2012.xls", b"fake-xls")
+    df = read_intraday(zpath, "1min")
+    assert seen["file_contents"] == b"fake-xls"
+    assert list(df["timestamp"]) == [datetime(2012, 1, 4, 9, 0)]
+
+
+def test_zero_price_rows_dropped(tmp_path):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "1min"
+    ws.append(["日付", "時間", "始値", "高値", "安値", "終値", "出来高"])
+    ws.append([datetime(2001, 9, 12), time(9, 0), 0, 0, 0, 0, 0])
+    ws.append([datetime(2001, 9, 12), time(9, 46), 9600, 9610, 9590, 9600, 5])
+    path = tmp_path / "zero.xlsx"
+    wb.save(path)
+    df = read_intraday(path, "1min")
+    assert list(df["timestamp"]) == [datetime(2001, 9, 12, 9, 46)]
+
+
+def test_high_low_expanded_to_include_open_close(tmp_path):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "5min"
+    ws.append(["日付", "時間", "始値", "高値", "安値", "終値", "出来高"])
+    ws.append([datetime(2008, 1, 9), time(18, 10), 14530, 14530, 14530, 14540, 57])
+    ws.append([datetime(2008, 1, 9), time(18, 15), 14540, 14550, 14540, 0, 10])
+    path = tmp_path / "hl.xlsx"
+    wb.save(path)
+    df = read_intraday(path, "5min")
+    assert len(df) == 1  # 終値0の行は落とす
+    assert df["high"].iloc[0] == 14540

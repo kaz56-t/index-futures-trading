@@ -49,41 +49,55 @@ OHLC = ["open", "high", "low", "close"]
 
 
 @lru_cache(maxsize=4)
-def _sheet_rows(path: Path) -> dict[str, list[tuple]]:
-    """新旧どちらの形式でも {シート名: ヘッダ除く行リスト} を返す。"""
+def _sheet_rows(path: Path, wanted: tuple[str, ...] = ()) -> dict[str, list[tuple]]:
+    """新旧どちらの形式でも {シート名: ヘッダ除く行リスト} を返す。
+
+    wanted を渡すと、その名前で始まるシートだけ読む（全シート読むと
+    全期間分で十数分かかるため）。
+
+    zip の中身は xlsx（2016年以降）とは限らず、2012〜2015年分は
+    xls が入っている（2026-12-25 全期間分で実測）。
+    """
     suffix = path.suffix.lower()
+    contents: bytes | None = None
+    if suffix == ".zip":
+        with zipfile.ZipFile(path) as zf:
+            names = [n for n in zf.namelist() if n.lower().endswith((".xlsx", ".xls"))]
+            if len(names) != 1:
+                raise ValueError(f"{path}: Excelファイルが {len(names)} 個ある")
+            contents = zf.read(names[0])
+            suffix = Path(names[0]).suffix.lower()
     if suffix == ".xls":
-        wb = xlrd.open_workbook(path, on_demand=True)
+        wb = (
+            xlrd.open_workbook(file_contents=contents, on_demand=True)
+            if contents is not None
+            else xlrd.open_workbook(path, on_demand=True)
+        )
         result = {}
         for name in wb.sheet_names():
+            if wanted and not name.startswith(wanted):
+                continue
             ws = wb.sheet_by_name(name)
             rows = []
             for i in range(1, ws.nrows):
-                vals = []
-                for c in range(ws.ncols):
-                    cell = ws.cell(i, c)
-                    v = cell.value
-                    if cell.ctype == xlrd.XL_CELL_DATE:
-                        v = xlrd.xldate_as_datetime(v, wb.datemode)
-                    vals.append(v if v != "" else None)
-                if vals[0] is not None:
+                vals = [
+                    xlrd.xldate_as_datetime(v, wb.datemode)
+                    if ws.cell_type(i, c) == xlrd.XL_CELL_DATE
+                    else (v if v != "" else None)
+                    for c, v in enumerate(ws.row_values(i))
+                ]
+                if vals and vals[0] is not None:
                     rows.append(tuple(vals))
             result[name] = rows
             wb.unload_sheet(name)
         return result
-    if suffix == ".zip":
-        with zipfile.ZipFile(path) as zf:
-            names = [n for n in zf.namelist() if n.lower().endswith(".xlsx")]
-            if len(names) != 1:
-                raise ValueError(f"{path}: xlsx が {len(names)} 個ある")
-            source = io.BytesIO(zf.read(names[0]))
-    else:
-        source = path
+    source = io.BytesIO(contents) if contents is not None else path
     wb = load_workbook(source, read_only=True, data_only=True)
     try:
         return {
             name: [r for r in list(wb[name].iter_rows(values_only=True))[1:] if r[0]]
             for name in wb.sheetnames
+            if not wanted or name.startswith(wanted)
         }
     finally:
         wb.close()
@@ -94,7 +108,7 @@ def _as_date(v) -> date:
 
 
 def read_daily(path: Path) -> pd.DataFrame | None:
-    sheets = _sheet_rows(path)
+    sheets = _sheet_rows(path, (DAILY_SHEET,))
     if DAILY_SHEET not in sheets:
         return None
     return pd.DataFrame(
@@ -126,7 +140,7 @@ def read_intraday(path: Path, sheet: str) -> pd.DataFrame:
     あれば新形式（取引日帰属）とみなし、17時以降を前取引日に戻す。
     なければ旧形式（暦日そのまま）。
     """
-    sheets = _sheet_rows(path)
+    sheets = _sheet_rows(path, (sheet,))
     names = [n for n in sheets if n == sheet or n.startswith(sheet)]
     raw = []
     for name in sorted(names):
@@ -143,6 +157,14 @@ def read_intraday(path: Path, sheet: str) -> pd.DataFrame:
     }
     records = []
     for d, t, o, h, lo, c, v in raw:
+        if not o or not h or not lo or not c:
+            # 価格ゼロ埋め・欠けのある行（2001-09-12 朝のゼロ埋め、
+            # 2013-12-13 15分足の終値0など）は落とす
+            continue
+        # 集計足の高値・安値が始値・終値を含まない行がある
+        # （2007/2008年の5分・15分足で計236行）。高安を広げて直す
+        h = max(h, o, c)
+        lo = min(lo, o, c)
         cal = prev_day[d] if trading_day_attributed and t >= time(17, 0) else d
         records.append(
             {
