@@ -1,0 +1,31 @@
+{
+  "name": "core-trend-vol-nikkei225-futures-base4",
+  "hypothesis": "買い持ち半分を残し、残り半分を月次の3/6/12か月トレンドの一致度×ボラティリティ目標15%（上限2倍）で増減させる。長い下落局面で残り半分が減り、買い持ちより Sharpe が上がり最大ドローダウンが小さくなるはず。上昇相場が続く期間では乗り遅れで負けうる。パラメータは1通りに固定し、探索しない。基準4枚の整数枚数。日経平均とS&P500の指数で事前に下調べ済み（OOS期間も見ている）なので、OOSは未見データではない。",
+  "contract": "nikkei225_micro",
+  "capital_yen": 500000,
+  "slippage_ticks": 1.0,
+  "split": {
+    "type": "walk_forward",
+    "folds": 5
+  },
+  "contracts": 4,
+  "max_target_abs": 1.5,
+  "execution": "next_open",
+  "data": {
+    "csv": "data/225labo/n225_daily.csv",
+    "source": "225Labo Nikkei225 futures daily (trading-day, night session included)",
+    "start": "2000-01-01",
+    "end": "2026-12-23",
+    "rolls": "data/225labo/n225_rolls.csv"
+  },
+  "strategies": [
+    {
+      "name": "core_plus_trend_vol",
+      "params_grid": {
+        "base_contracts": [
+          4
+        ]
+      }
+    }
+  ]
+}

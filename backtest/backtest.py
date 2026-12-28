@@ -474,13 +474,55 @@ def volatility_adjusted_long(
     contracts = (base_contracts * ratio.clip(lower=0, upper=max_multiple)).round()
     target = (contracts / base_contracts).where(ref_vol.notna() & vol.notna(), 0.0)
     if rebalance == "monthly":
-        # Keep only month-end decisions, carry them through the next month.
-        month = pd.Series(df.index.to_period("M"), index=df.index)
-        next_month = month.shift(-1)
-        next_month.iloc[-1] = (df.index[-1] + pd.offsets.BDay(1)).to_period("M")
-        is_month_end = month != next_month
-        target = target.where(is_month_end).ffill().fillna(0.0)
+        target = hold_month_end_decisions(target)
     return target.astype(float)
+
+
+def hold_month_end_decisions(target: pd.Series) -> pd.Series:
+    """Keep only month-end decisions, carry them through the next month."""
+    month = pd.Series(target.index.to_period("M"), index=target.index)
+    next_month = month.shift(-1)
+    next_month.iloc[-1] = (target.index[-1] + pd.offsets.BDay(1)).to_period("M")
+    return target.where(month != next_month).ffill().fillna(0.0)
+
+
+def core_plus_trend_vol(
+    df: pd.DataFrame,
+    base_contracts: int = 4,
+    core: float = 0.5,
+    lookbacks: tuple[int, ...] = (63, 126, 252),
+    vol_window: int = 20,
+    vol_target: float = 0.15,
+    max_multiple: float = 2.0,
+) -> pd.Series:
+    """Half buy-and-hold, half monthly trend x volatility targeting. Long only.
+
+    trend = share of the 3/6/12-month lookbacks with a positive return;
+    size = clip(vol_target / annualised realised vol, 0, max_multiple);
+    target = core + (1 - core) * trend * size, revised at month ends and
+    rounded so that ``base_contracts * target`` is a whole number of
+    contracts. Flat until the longest lookback is available.
+    """
+    close = df["close"].astype(float)
+    trend = sum((close > close.shift(n)).astype(float) for n in lookbacks)
+    vol = close.pct_change().rolling(vol_window).std() * math.sqrt(245)
+    size = (vol_target / vol.replace(0, np.nan)).clip(0, max_multiple)
+    target = core + (1 - core) * trend / len(lookbacks) * size
+    target = (target * base_contracts).round() / base_contracts
+    ready = close.shift(max(lookbacks)).notna() & size.notna()
+    return hold_month_end_decisions(target.where(ready, 0.0))
+
+
+def overnight_only(df: pd.DataFrame) -> pd.Series:
+    """Long from each day-session close to the next day-session open.
+
+    Needs the two-bars-per-day frame of experiment.day_night_bars: the
+    decision at a date's last bar (the close) is held over the night bar.
+    The rule depends only on the clock, so both orders can be placed
+    before the closing and opening auctions.
+    """
+    dates = pd.Series(df.index.date, index=df.index)
+    return (~dates.duplicated(keep="last")).astype(float)
 
 
 def vwap_deviation(
@@ -574,6 +616,8 @@ STRATEGIES = {
     "rsi_dip_buy_trend": rsi_dip_buy_trend,
     "ma_trend_vol_filter": ma_trend_vol_filter,
     "volatility_adjusted_long": volatility_adjusted_long,
+    "core_plus_trend_vol": core_plus_trend_vol,
+    "overnight_only": overnight_only,
 }
 
 
