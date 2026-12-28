@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backtest"))
 
 from import_225labo import (  # noqa: E402
     import_files,
+    merge_intraday,
     read_daily,
     read_intraday,
     validate,
@@ -67,6 +68,55 @@ def test_import_zip_and_merge_dedupe(tmp_path):
     assert (out / "n225_1m.csv").exists()
     head = (out / "n225_1m.csv").read_text().splitlines()[0]
     assert head == "timestamp,open,high,low,close,volume"
+
+
+def test_monday_night_bars_fall_on_saturday(tmp_path):
+    # 月曜取引日の夜間は金曜17:00〜土曜6:00。深夜バーは土曜の日付になる
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "5min"
+    ws.append(["日付", "時間", "始値", "高値", "安値", "終値", "出来高"])
+    fri, mon = datetime(2025, 6, 6), datetime(2025, 6, 9)
+    for day, t in [
+        (fri, time(8, 45)),
+        (mon, time(17, 0)),
+        (mon, time(1, 0)),
+        (mon, time(8, 45)),
+    ]:
+        ws.append([day, t, 100, 100, 100, 100, 1])
+    path = tmp_path / "w.xlsx"
+    wb.save(path)
+    assert list(read_intraday(path, "5min")["timestamp"]) == [
+        datetime(2025, 6, 6, 8, 45),
+        datetime(2025, 6, 6, 17, 0),
+        datetime(2025, 6, 7, 1, 0),
+        datetime(2025, 6, 9, 8, 45),
+    ]
+
+
+def test_trading_day_in_two_year_files_is_not_doubled(tmp_path):
+    # 2015-01-05 の夜間は実際には 2014-12-30 夕方。翌年ファイルでは
+    # 前取引日が分からず 2015-01-02 と近似される
+    def book(name, rows):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "15min"
+        ws.append(["日付", "時間", "始値", "高値", "安値", "終値", "出来高"])
+        for day, t in rows:
+            ws.append([day, t, 100, 100, 100, 100, 1])
+        wb.save(tmp_path / name)
+        return read_intraday(tmp_path / name, "15min")
+
+    last, first = datetime(2014, 12, 30), datetime(2015, 1, 5)
+    night = [(first, time(17, 0)), (first, time(1, 0)), (first, time(9, 0))]
+    old = book("2014.xlsx", [(last, time(9, 0)), *night])
+    new = book("2015.xlsx", night)
+    assert list(merge_intraday([old, new])["timestamp"]) == [
+        datetime(2014, 12, 30, 9, 0),
+        datetime(2014, 12, 30, 17, 0),
+        datetime(2014, 12, 31, 1, 0),
+        datetime(2015, 1, 5, 9, 0),
+    ]
 
 
 def test_validate_rejects_implausible_jump():

@@ -29,7 +29,8 @@
     "csv": "data/225labo/n225_daily.csv",
     "source": "225Labo Nikkei225 futures daily (trading-day, night session included)",
     "start": "2000-01-01",
-    "end": "2026-12-23"
+    "end": "2026-12-23",
+    "rolls": "data/225labo/n225_rolls.csv"
   },
   "execution": "next_open"
 }

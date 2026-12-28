@@ -12,7 +12,9 @@ Spec (JSON, see experiments/*.json):
   "name": "rsi-robustness",
   "hypothesis": "why this might work, written BEFORE running",
   "data": {"csv": "data/nikkei225_daily.csv", "source": "yahoo ^N225",
-           "start": "2000-01-01", "end": null},
+           "start": "2000-01-01", "end": null,
+           "rolls": "data/225labo/n225_rolls.csv"},   // optional: contract
+                                 // roll correction, see estimate_rolls.py
   "contract": "nikkei225_micro", "capital_yen": 500000, "contracts": 1,
   "slippage_ticks": 1.0, "execution": "close" | "next_open",
   "bars_per_year": 245,          // Sharpe annualisation (intraday: bars/yr)
@@ -28,10 +30,24 @@ Spec (JSON, see experiments/*.json):
   ]
 }
 
+"walk_forward" evaluates each fixed parameter set on consecutive OOS
+blocks. When a grid has several sets it also adds one record named
+"walk_forward_selected": for every block the set with the best Sharpe on
+all data before that block is used, so no OOS result picks a parameter.
+
 Gates for a candidate (all must hold):
   - OOS P&L > 0
-  - OOS Sharpe > buy-and-hold OOS Sharpe (same period)
   - OOS P&L > 0 with slippage x2
+  - significant improvement on buy-and-hold: the lower end of the 90%
+    paired block-bootstrap interval of the OOS Sharpe gain is above 0,
+    either for the strategy on its own or for buy-and-hold plus the
+    strategy at equal risk (weights from in-sample volatility).
+Sharpe gains use daily constant-notional returns. The interval is not
+corrected for the number of trials; read it with the trial count.
+
+With "flat_last_bars" the record also has "session_bh": holding long
+only while the strategy is allowed to hold. It shows whether the rule
+adds anything within the session; it is not a gate.
 
 Usage:
     python3 backtest/experiment.py run experiments/rsi-robustness.json
@@ -49,6 +65,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -59,6 +76,7 @@ from backtest import (  # noqa: E402
     STRATEGIES,
     Config,
     Contract,
+    annual_sharpe,
     load_csv,
     metrics,
     run_backtest,
@@ -133,19 +151,98 @@ def apply_flat_last_bars(target: pd.Series, flat_last_bars: int) -> pd.Series:
     return target.where(rank_from_end >= flat_last_bars, 0.0)
 
 
+def take_slices(obj, slices: list[slice]):
+    return pd.concat([obj.iloc[s] for s in slices])
+
+
 def slice_metrics(res: pd.DataFrame, slices: list[slice], cfg: Config) -> dict:
     """Metrics over concatenated slices (walk-forward OOS blocks)."""
-    pnl = pd.concat([res["pnl_yen"].iloc[s] for s in slices])
-    sub = pd.DataFrame(
-        {
-            "close": pd.concat([res["close"].iloc[s] for s in slices]),
-            "position": pd.concat([res["position"].iloc[s] for s in slices]),
-            "pnl_yen": pnl,
-            "cost_yen": pd.concat([res["cost_yen"].iloc[s] for s in slices]),
-        }
-    )
+    sub = take_slices(res, slices)
     sub["equity_yen"] = cfg.capital_yen + sub["pnl_yen"].cumsum()
     return metrics(sub, cfg)
+
+
+TRADING_DAYS = 245
+BOOTSTRAP_BLOCK_DAYS = 60
+BOOTSTRAP_SAMPLES = 2000
+
+
+def daily_returns(res: pd.DataFrame, slices: list[slice]) -> pd.Series:
+    """Constant-notional returns summed per calendar date."""
+    ret = take_slices(res["ret"], slices)
+    return ret.groupby(ret.index.date).sum()
+
+
+def sharpe_gain(a: pd.Series, b: pd.Series, seed: int = 0) -> dict:
+    """OOS Sharpe of ``a`` minus ``b`` with a 90% interval.
+
+    Paired circular block bootstrap: the same days are drawn for both
+    series, in blocks long enough to keep volatility clusters together.
+    """
+    if not a.index.equals(b.index):
+        raise ValueError("a and b must cover the same days")
+    gain = annual_sharpe(a, TRADING_DAYS) - annual_sharpe(b, TRADING_DAYS)
+    n = len(a)
+    block = min(BOOTSTRAP_BLOCK_DAYS, n)
+    rng = np.random.default_rng(seed)
+    starts = rng.integers(0, n, (BOOTSTRAP_SAMPLES, -(-n // block)))
+    offsets = np.arange(block)
+
+    def sharpe(x: np.ndarray) -> float:
+        sd = x.std(ddof=1) if n > 1 else 0.0
+        return x.mean() / sd * TRADING_DAYS**0.5 if sd > 0 else 0.0
+
+    av, bv = a.to_numpy(), b.to_numpy()
+    draws = []
+    for row in starts:
+        idx = ((row[:, None] + offsets) % n).ravel()[:n]
+        draws.append(sharpe(av[idx]) - sharpe(bv[idx]))
+    low, high = np.percentile(draws, [5, 95])
+    return {
+        "gain": round(gain, 2),
+        "ci90_low": round(float(low), 3),
+        "ci90_high": round(float(high), 3),
+    }
+
+
+def compare_with_bh(
+    res: pd.DataFrame, bh: pd.DataFrame, is_slice: slice, oos_slices: list[slice]
+) -> dict:
+    """Sharpe gain of the strategy alone, and of adding it to buy-and-hold."""
+    strat, hold = daily_returns(res, oos_slices), daily_returns(bh, oos_slices)
+    strat_sd = daily_returns(res, [is_slice]).std()
+    hold_sd = daily_returns(bh, [is_slice]).std()
+    added = None
+    if strat_sd > 0 and hold_sd > 0:
+        added = sharpe_gain(hold / hold_sd + strat / strat_sd, hold)
+    return {"alone": sharpe_gain(strat, hold), "added_to_bh": added}
+
+
+def select_walk_forward(
+    targets: list[pd.Series], results: list[pd.DataFrame], oos_slices: list[slice]
+) -> tuple[pd.Series, list[int]]:
+    """Stitch a target that re-selects the parameter set for every block.
+
+    The choice for a block uses only bars before it. target[t] is held
+    during t+1, so the stitched target switches one bar before the block.
+    Before the first block it follows the first choice; those in-sample
+    bars only set the risk weight and are not evidence.
+    """
+    stitched, chosen = None, []
+    for s in oos_slices:
+        scores = [annual_sharpe(r["ret"].iloc[: s.start], 1) for r in results]
+        best = int(np.argmax(scores))
+        chosen.append(best)
+        if stitched is None:
+            stitched = targets[best].copy()
+        stitched.iloc[s.start - 1 : s.stop] = (
+            targets[best].iloc[s.start - 1 : s.stop].to_numpy()
+        )
+    return stitched, chosen
+
+
+def load_rolls(path: str | Path) -> pd.Series:
+    return pd.read_csv(path, parse_dates=["date"]).set_index("date")["gap_ratio"]
 
 
 def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
@@ -158,6 +255,7 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
         df = df[df.index <= data["end"]]
     if spec.get("daytime_only"):
         df = daytime_only(df)
+    rolls = load_rolls(data["rolls"]) if data.get("rolls") else None
     base = CONTRACTS[spec.get("contract", "nikkei225_micro")]
     slip = float(spec.get("slippage_ticks", 1.0))
     contract = Contract(
@@ -175,13 +273,20 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
     )
     is_slice, oos_slices = split_masks(len(df), spec.get("split", {}))
 
-    bh = run_backtest(df, pd.Series(1.0, index=df.index), contract, cfg)
+    bh = run_backtest(df, pd.Series(1.0, index=df.index), contract, cfg, rolls)
     bh_oos = slice_metrics(bh, oos_slices, cfg)
+    session_bh = None
+    if spec.get("flat_last_bars"):
+        session_target = apply_flat_last_bars(
+            pd.Series(1.0, index=df.index), int(spec["flat_last_bars"])
+        )
+        session_bh = run_backtest(df, session_target, contract, cfg, rolls)
 
     records = []
     for entry in spec["strategies"]:
         name = entry["name"]
         fn = STRATEGIES[name]
+        trials = []
         for params in expand_grid(entry.get("params_grid", {})):
             p = dict(params)
             if "allow_short" in fn.__code__.co_varnames:
@@ -189,16 +294,26 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
             target = fn(df, **p)
             if spec.get("flat_last_bars"):
                 target = apply_flat_last_bars(target, int(spec["flat_last_bars"]))
-            res = run_backtest(df, target, contract, cfg)
-            res_x2 = run_backtest(df, target, contract_x2, cfg)
+            trials.append((p, target, run_backtest(df, target, contract, cfg, rolls)))
+        if spec.get("split", {}).get("type") == "walk_forward" and len(trials) > 1:
+            grid = [t[0] for t in trials]
+            target, chosen = select_walk_forward(
+                [t[1] for t in trials], [t[2] for t in trials], oos_slices
+            )
+            p = {"walk_forward_selected": [grid[i] for i in chosen]}
+            trials.append((p, target, run_backtest(df, target, contract, cfg, rolls)))
+        for p, target, res in trials:
+            res_x2 = run_backtest(df, target, contract_x2, cfg, rolls)
             is_m = slice_metrics(res, [is_slice], cfg)
             oos_m = slice_metrics(res, oos_slices, cfg)
             oos_x2 = slice_metrics(res_x2, oos_slices, cfg)
-            trades = extract_trades(res, contract.cost_per_contract_side, cfg.contracts)
+            trades = extract_trades(res)
+            vs_bh = compare_with_bh(res, bh, is_slice, oos_slices)
             gates = {
                 "oos_pnl_positive": oos_m["total_pnl_yen"] > 0,
-                "oos_sharpe_beats_bh": oos_m["sharpe_on_capital"]
-                > bh_oos["sharpe_on_capital"],
+                "improves_bh": any(
+                    g is not None and g["ci90_low"] > 0 for g in vs_bh.values()
+                ),
                 "survives_slippage_x2": oos_x2["total_pnl_yen"] > 0,
             }
             oos_index = df.index[
@@ -251,13 +366,24 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
                 "bh_oos": {
                     "total_pnl_yen": bh_oos["total_pnl_yen"],
                     "sharpe_on_capital": bh_oos["sharpe_on_capital"],
+                    "sharpe_const_notional": bh_oos["sharpe_const_notional"],
                     "max_drawdown_yen": bh_oos["max_drawdown_yen"],
                     "total_cost_yen": bh_oos["total_cost_yen"],
                 },
+                "vs_bh": vs_bh,
                 "trades": trade_stats(trades),
                 "gates": gates,
                 "passes_gates": all(gates.values()),
             }
+            if session_bh is not None:
+                session_m = slice_metrics(session_bh, oos_slices, cfg)
+                rec["session_bh_oos"] = {
+                    **session_m,
+                    "sharpe_gain": sharpe_gain(
+                        daily_returns(res, oos_slices),
+                        daily_returns(session_bh, oos_slices),
+                    ),
+                }
             records.append(rec)
 
     registry.parent.mkdir(parents=True, exist_ok=True)
@@ -277,6 +403,12 @@ def load_registry(registry: Path = REGISTRY) -> list[dict]:
     ]
 
 
+def _oos_sharpe(rec: dict) -> float:
+    """Constant-notional OOS Sharpe; old registry rows only have the yen one."""
+    oos = rec["oos"]
+    return oos.get("sharpe_const_notional", oos["sharpe_on_capital"])
+
+
 def summary(top: int = 20, registry: Path = REGISTRY) -> str:
     records = load_registry(registry)
     if not records:
@@ -285,7 +417,7 @@ def summary(top: int = 20, registry: Path = REGISTRY) -> str:
     # multiple-testing purposes counts unique trials ever tried).
     latest = {r["trial_id"]: r for r in records}
     uniq = list(latest.values())
-    ranked = sorted(uniq, key=lambda r: r["oos"]["sharpe_on_capital"], reverse=True)
+    ranked = sorted(uniq, key=_oos_sharpe, reverse=True)
     lines = [
         f"総試行数（ユニーク）: {len(uniq)}  /  レジストリ総行数: {len(records)}",
         "※ 試行数が多いほど「一番良かったもの」は偶然で良く見える。"
@@ -296,7 +428,7 @@ def summary(top: int = 20, registry: Path = REGISTRY) -> str:
     ]
     for r in ranked[:top]:
         lines.append(
-            f"{r['oos']['sharpe_on_capital']:>10.2f} "
+            f"{_oos_sharpe(r):>10.2f} "
             f"{r['oos']['total_pnl_yen']:>10,} "
             f"{r['is']['total_pnl_yen']:>10,} "
             f"{r['oos_slippage_x2_pnl_yen']:>10,} "
@@ -310,8 +442,8 @@ def summary(top: int = 20, registry: Path = REGISTRY) -> str:
         lines.append(
             f"  PASS {r['strategy']} "
             f"{json.dumps(r['params'], ensure_ascii=False)} "
-            f"OOS Sharpe {r['oos']['sharpe_on_capital']} "
-            f"(BH {r['bh_oos']['sharpe_on_capital']})"
+            f"OOS Sharpe {_oos_sharpe(r)} "
+            f"(BH {_oos_sharpe({'oos': r['bh_oos']})})"
         )
     if not passed:
         lines.append("  通過なし。実弾候補はまだ無い、というのが現在の結論。")
@@ -332,14 +464,14 @@ def main() -> None:
     if args.cmd == "run":
         records = run_spec(Path(args.spec), Path(args.registry))
         passed = sum(r["passes_gates"] for r in records)
-        best = max(records, key=lambda r: r["oos"]["sharpe_on_capital"])
+        best = max(records, key=_oos_sharpe)
         print(f"{args.spec}: {len(records)} trials, gate pass {passed}")
         print(
             f"best OOS: {best['strategy']} "
             f"{json.dumps(best['params'], ensure_ascii=False)} "
-            f"Sharpe {best['oos']['sharpe_on_capital']} "
+            f"Sharpe {_oos_sharpe(best)} "
             f"P&L {best['oos']['total_pnl_yen']:,} yen "
-            f"(BH Sharpe {best['bh_oos']['sharpe_on_capital']})"
+            f"(BH Sharpe {_oos_sharpe({'oos': best['bh_oos']})})"
         )
     else:
         print(summary(args.top, Path(args.registry)))

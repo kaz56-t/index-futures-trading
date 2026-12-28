@@ -16,7 +16,8 @@
     "csv": "data/225labo/n225_5m.csv",
     "source": "225Labo Nikkei225 futures 5m (daytime session only, flat before close)",
     "start": "2001-01-01",
-    "end": "2026-12-24"
+    "end": "2026-12-24",
+    "rolls": "data/225labo/n225_rolls.csv"
   },
   "strategies": [
     {

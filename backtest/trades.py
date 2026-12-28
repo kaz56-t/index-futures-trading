@@ -1,62 +1,75 @@
 """Extract individual trades from engine output.
 
-A trade = one contiguous segment of constant non-zero position.
-P&L includes costs: entry cost is charged by the engine on the first
-held bar; exit cost is charged on the bar where the position leaves
-(flat or flip), so we allocate the exit-side share of that bar's
-turnover cost back to the closing trade. For a flip (+1 -> -1) the
-turnover is 2 and half of it belongs to the closing trade.
+A trade = one contiguous segment of constant non-zero position. Its P&L
+covers everything the position earned and paid:
+
+- the entry cost, on the first held bar;
+- with next-open execution, the gap from the last held close to the exit
+  open. The engine books it on the bar after the segment
+  (``carry_pnl_yen``) and it is moved back to the closing trade here;
+- the exit cost, which lands on that same bar. A cost is split between
+  the two segments by how much each side traded: a flip (+1 -> -1)
+  halves it, adding (1 -> 2) is charged to the new segment, reducing
+  (2 -> 1) to the old one.
+
+So the segments always sum to the engine's total P&L.
 """
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 
-def extract_trades(
-    res: pd.DataFrame, cost_per_side_yen: float, contracts: int = 1
-) -> pd.DataFrame:
-    pos = res["position"].to_numpy()
-    pnl = res["pnl_yen"].to_numpy()
-    dates = res.index
-    trades = []
-    i, n = 0, len(pos)
-    while i < n:
-        if pos[i] == 0:
-            i += 1
-            continue
-        j = i
-        while j + 1 < n and pos[j + 1] == pos[i]:
-            j += 1
-        trade_pnl = float(pnl[i : j + 1].sum())
-        # Exit cost lands on bar j+1 (turnover there); allocate the
-        # share attributable to closing this position.
-        if j + 1 < n:
-            trade_pnl -= abs(pos[i]) * contracts * cost_per_side_yen
-        trades.append(
-            {
-                "entry_date": dates[i],
-                "exit_date": dates[j],
-                "direction": "long" if pos[i] > 0 else "short",
-                "holding_bars": j - i + 1,
-                "entry_close": float(res["close"].iloc[i]),
-                "exit_close": float(res["close"].iloc[j]),
-                "pnl_yen": round(trade_pnl),
-                "win": trade_pnl > 0,
-            }
-        )
-        i = j + 1
-    cols = [
-        "entry_date",
-        "exit_date",
-        "direction",
-        "holding_bars",
-        "entry_close",
-        "exit_close",
-        "pnl_yen",
-        "win",
-    ]
-    return pd.DataFrame(trades, columns=cols)
+def _exit_share(old: np.ndarray, new: np.ndarray) -> np.ndarray:
+    """Share of an old->new transition cost that belongs to closing old."""
+    same_side = old * new > 0
+    closed = np.where(same_side, np.maximum(np.abs(old) - np.abs(new), 0), np.abs(old))
+    turnover = np.abs(new - old)
+    return np.divide(closed, turnover, out=np.zeros_like(closed), where=turnover > 0)
+
+
+def segment_pnl(res: pd.DataFrame) -> pd.DataFrame:
+    """One row per constant-position segment: start, end, position, pnl_yen."""
+    pos = res["position"].to_numpy(dtype=float)
+    if len(pos) == 0:
+        return pd.DataFrame(columns=["start", "end", "position", "pnl_yen"])
+    starts = np.r_[0, np.flatnonzero(pos[1:] != pos[:-1]) + 1]
+    pnl = np.add.reduceat(res["pnl_yen"].to_numpy(dtype=float), starts)
+    later = starts[1:]
+    to_previous = (
+        res["carry_pnl_yen"].to_numpy(dtype=float)[later]
+        - _exit_share(pos[later - 1], pos[later])
+        * res["cost_yen"].to_numpy(dtype=float)[later]
+    )
+    pnl[1:] -= to_previous
+    pnl[:-1] += to_previous
+    return pd.DataFrame(
+        {
+            "start": starts,
+            "end": np.r_[later - 1, len(pos) - 1],
+            "position": pos[starts],
+            "pnl_yen": pnl,
+        }
+    )
+
+
+def extract_trades(res: pd.DataFrame) -> pd.DataFrame:
+    segments = segment_pnl(res)
+    held = segments[segments["position"] != 0]
+    start, end = held["start"].to_numpy(int), held["end"].to_numpy(int)
+    return pd.DataFrame(
+        {
+            "entry_date": res.index[start],
+            "exit_date": res.index[end],
+            "direction": np.where(held["position"] > 0, "long", "short"),
+            "holding_bars": end - start + 1,
+            "entry_close": res["close"].to_numpy(dtype=float)[start],
+            "exit_close": res["close"].to_numpy(dtype=float)[end],
+            "pnl_yen": held["pnl_yen"].round().astype(int).to_numpy(),
+            "win": (held["pnl_yen"] > 0).to_numpy(),
+        }
+    )
 
 
 def trade_stats(trades: pd.DataFrame) -> dict:
