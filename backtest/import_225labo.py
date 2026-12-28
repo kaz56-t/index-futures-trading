@@ -22,9 +22,11 @@
 - 日足: ``date,open,high,low,close,volume``（取引日日足シート。
   日足シートのあるファイルが入力に無い場合は出力しない）
 - 分足: ``timestamp,open,high,low,close,volume``
-  timestamp は実際の暦日時（Asia/Tokyo）。新形式の夜間 17:00 以降の
-  バーは前取引日の暦日に戻す。先頭の取引日だけは前取引日が
-  分からないため前営業日（平日）で近似する。
+  timestamp は実際の暦日時（Asia/Tokyo）。新形式の夜間セッションは
+  前取引日の夕方に始まるので、17:00 以降のバーは前取引日の暦日、
+  0:00〜6:00 のバーはその翌暦日に直す（月曜取引日の深夜バーは
+  土曜の未明になる）。先頭の取引日だけは前取引日が分からないため
+  前営業日（平日）で近似する。
 
 データは本人利用のみ・第三者提供禁止のため、出力先は gitignore 対象の
 ``data/`` 配下とし、リポジトリにはコミットしない。
@@ -137,7 +139,8 @@ def read_intraday(path: Path, sheet: str) -> pd.DataFrame:
     """分足を読み、timestamp を実際の暦日時に直す。
 
     旧形式の分割シート（1min① 等）も拾う。深夜バー（0〜6時）が
-    あれば新形式（取引日帰属）とみなし、17時以降を前取引日に戻す。
+    あれば新形式（取引日帰属）とみなし、17時以降を前取引日に、
+    深夜バーを前取引日の翌暦日に戻す。
     なければ旧形式（暦日そのまま）。
     """
     sheets = _sheet_rows(path, (sheet,))
@@ -165,7 +168,11 @@ def read_intraday(path: Path, sheet: str) -> pd.DataFrame:
         # （2007/2008年の5分・15分足で計236行）。高安を広げて直す
         h = max(h, o, c)
         lo = min(lo, o, c)
-        cal = prev_day[d] if trading_day_attributed and t >= time(17, 0) else d
+        cal = d
+        if trading_day_attributed and t >= time(17, 0):
+            cal = prev_day[d]
+        elif trading_day_attributed and t < time(7, 0):
+            cal = prev_day[d] + timedelta(days=1)
         records.append(
             {
                 "timestamp": datetime.combine(cal, t),
@@ -203,6 +210,20 @@ def merge(frames: list[pd.DataFrame], key: str) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
+def merge_intraday(frames: list[pd.DataFrame]) -> pd.DataFrame:
+    """分足の結合。同じ取引日・同じ時刻の足は1本にする（後勝ち）。
+
+    年末年始をまたぐ取引日は前年と翌年の両方のファイルに入っている。
+    翌年側では先頭の取引日なので夜間の暦日が近似になり、timestamp では
+    重複と判定できない。近似は実際より後の日付にしかならないため、
+    早い方の timestamp を採用する。
+    """
+    df = pd.concat(frames, ignore_index=True)
+    key = [df["trading_date"], df["timestamp"].dt.time]
+    df["timestamp"] = df.groupby(key)["timestamp"].transform("min")
+    return merge([df], "timestamp")
+
+
 def import_files(paths: list[Path], out_dir: Path) -> dict[str, pd.DataFrame]:
     out_dir.mkdir(parents=True, exist_ok=True)
     result: dict[str, pd.DataFrame] = {}
@@ -215,7 +236,7 @@ def import_files(paths: list[Path], out_dir: Path) -> dict[str, pd.DataFrame]:
         result["daily"] = daily
 
     for sheet, suffix in INTRADAY_SHEETS.items():
-        df = merge([read_intraday(p, sheet) for p in paths], "timestamp")
+        df = merge_intraday([read_intraday(p, sheet) for p in paths])
         validate(df, "timestamp", daily=False)
         out = df.drop(columns="trading_date").copy()
         out["timestamp"] = out["timestamp"].dt.strftime("%Y-%m-%dT%H:%M:%S+09:00")

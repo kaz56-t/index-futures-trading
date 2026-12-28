@@ -22,11 +22,15 @@ import argparse
 import itertools
 import json
 import math
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from trades import segment_pnl  # noqa: E402
 
 
 # ---------------------------------------------------------------- contracts
@@ -79,8 +83,24 @@ class Config:
     execution: str = "close"
 
 
+def roll_gaps_on_bars(index: pd.DatetimeIndex, rolls: pd.Series) -> pd.Series:
+    """Put each roll gap on the first bar dated on or after the roll date."""
+    out = pd.Series(0.0, index=index)
+    dates = index.tz_localize(None).normalize()
+    for day, gap in rolls.items():
+        i = dates.searchsorted(pd.Timestamp(day))
+        # i == 0: the roll happened before the data starts.
+        if 0 < i < len(index):
+            out.iloc[i] += gap
+    return out
+
+
 def run_backtest(
-    df: pd.DataFrame, target: pd.Series, contract: Contract, cfg: Config
+    df: pd.DataFrame,
+    target: pd.Series,
+    contract: Contract,
+    cfg: Config,
+    rolls: pd.Series | None = None,
 ) -> pd.DataFrame:
     """target: desired position multiple decided at each bar's close.
 
@@ -88,6 +108,18 @@ def run_backtest(
     fractional / larger multiples up to ``cfg.max_target_abs``. The held
     contract count is ``position * cfg.contracts`` and costs scale with
     the change in contract count.
+
+    ``pnl_yen`` is the fixed-contract-count result in yen. ``ret`` is the
+    same path at constant notional (position 1 = notional equal to
+    capital at every bar), which does not let high price levels dominate
+    and charges the cost as a fraction of the price at that time.
+    ``carry_pnl_yen`` is the part of a bar's P&L earned by the position
+    held before that bar's fill (the overnight gap with next_open).
+
+    ``rolls`` (roll date -> new contract / old contract - 1, see
+    estimate_rolls.py) corrects an unadjusted continuous series: a
+    position carried into the roll does not earn the price gap between
+    the two contracts, and pays to close the old one and open the new.
     """
     out = pd.DataFrame(index=df.index)
     out["close"] = df["close"].astype(float)
@@ -102,7 +134,9 @@ def run_backtest(
     out["position"] = tgt.shift(1).fillna(0.0)
     if cfg.execution == "close":
         price_change = out["close"].diff().fillna(0.0)
+        carry = pd.Series(0.0, index=df.index)
         gross = out["position"] * price_change
+        carried = out["position"]
     elif cfg.execution == "next_open":
         if "open" not in df.columns:
             raise ValueError("execution='next_open' needs an open column")
@@ -113,16 +147,38 @@ def run_backtest(
         prev_position = out["position"].shift(1).fillna(0.0)
         gap = (open_ - out["close"].shift(1)).fillna(0.0)
         intraday = out["close"] - open_
-        gross = prev_position * gap + out["position"] * intraday
+        carry = prev_position * gap
+        gross = carry + out["position"] * intraday
+        carried = prev_position
     else:
         raise ValueError(f"unknown execution: {cfg.execution}")
-    gross = gross * contract.multiplier * cfg.contracts
     turnover = out["position"].diff().abs().fillna(out["position"].abs())
+    base_price = out["close"].shift(1).fillna(out["close"])
+    if rolls is not None:
+        gaps = roll_gaps_on_bars(df.index, rolls)
+        correction = -carried * gaps * base_price
+        gross = gross + correction
+        if cfg.execution == "next_open":
+            carry = carry + correction
+        # Only what stays open is rolled; a close or a new entry on this bar
+        # trades one contract month and is already in the turnover.
+        before, after = out["position"].shift(1).fillna(0.0), out["position"]
+        kept = np.minimum(before.abs(), after.abs()).where(before * after > 0, 0.0)
+        turnover = turnover + 2 * kept * (gaps != 0)
+    cost_points = turnover * contract.cost_per_contract_side / contract.multiplier
+    out["ret"] = (gross - cost_points) / base_price
+    gross = gross * contract.multiplier * cfg.contracts
+    out["carry_pnl_yen"] = carry * contract.multiplier * cfg.contracts
     costs = turnover * cfg.contracts * contract.cost_per_contract_side
     out["pnl_yen"] = gross - costs
     out["cost_yen"] = costs
     out["equity_yen"] = cfg.capital_yen + out["pnl_yen"].cumsum()
     return out
+
+
+def annual_sharpe(ret: pd.Series, periods_per_year: float) -> float:
+    sd = float(ret.std()) if len(ret) > 1 else 0.0
+    return float(ret.mean()) / sd * math.sqrt(periods_per_year) if sd > 0 else 0.0
 
 
 def metrics(res: pd.DataFrame, cfg: Config) -> dict:
@@ -140,16 +196,25 @@ def metrics(res: pd.DataFrame, cfg: Config) -> dict:
     # Entries = bars where a new non-zero position starts (incl. flips).
     pos = res["position"]
     entries = int(((pos != 0) & (pos != pos.shift(1).fillna(0))).sum())
-    # Round-trip-ish win rate on contiguous holding segments.
-    seg_id = (pos != pos.shift(1)).cumsum()
-    seg_pnl = pnl.groupby(seg_id).sum()
-    held = seg_pnl[pos.groupby(seg_id).first() != 0]
+    # Win rate on contiguous holding segments, exit gap and cost included.
+    segments = segment_pnl(res)
+    held = segments.loc[segments["position"] != 0, "pnl_yen"]
+    ret = res["ret"]
+    cum_ret = ret.cumsum()
+    ret_drawdown = cum_ret - cum_ret.cummax().clip(lower=0.0)
     return {
         "bars": int(len(res)),
         "total_pnl_yen": round(total),
         "return_on_capital_pct": round(100 * total / cfg.capital_yen, 2),
         "annualised_pct_on_capital": round(100 * total / cfg.capital_yen / years, 2),
         "sharpe_on_capital": round(sharpe, 2),
+        # Constant notional: comparable across price levels and eras. Returns
+        # are added, not compounded, so a drawdown can exceed 100%.
+        "sharpe_const_notional": round(annual_sharpe(ret, cfg.bars_per_year), 2),
+        "annualised_pct_const_notional": round(100 * float(ret.sum()) / years, 2),
+        "max_drawdown_pct_const_notional": round(100 * float(ret_drawdown.min()), 2)
+        if len(ret)
+        else 0,
         "max_drawdown_yen": round(float(drawdown.min())) if len(drawdown) else 0,
         "max_drawdown_pct_of_capital": round(
             100 * float(drawdown.min()) / cfg.capital_yen, 2
@@ -208,10 +273,7 @@ def rsi_mean_reversion(
     df: pd.DataFrame, period: int = 14, low: float = 30, high: float = 70
 ) -> pd.Series:
     close = df["close"].astype(float)
-    delta = close.diff()
-    gain = delta.clip(lower=0).rolling(period).mean()
-    loss = (-delta.clip(upper=0)).rolling(period).mean()
-    rsi = 100 - 100 / (1 + gain / loss.replace(0, np.nan))
+    rsi = _rsi(close, period)
     sig = pd.Series(0.0, index=df.index)
     sig[rsi < low] = 1.0
     sig[rsi > high] = -1.0
@@ -305,7 +367,9 @@ def _rsi(close: pd.Series, period: int) -> pd.Series:
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(period).mean()
     loss = (-delta.clip(upper=0)).rolling(period).mean()
-    return 100 - 100 / (1 + gain / loss.replace(0, np.nan))
+    # gain / (gain + loss) is the same formula without dividing by a zero
+    # loss: an all-up window is 100. A window with no moves stays undefined.
+    return 100 * gain / (gain + loss).replace(0, np.nan)
 
 
 def ma_trend_long(df: pd.DataFrame, trend: int = 200) -> pd.Series:
@@ -396,7 +460,10 @@ def volatility_adjusted_long(
     as strongly. ``rebalance="monthly"`` only revises the count at
     month-end closes (the Moreira-Muir style monthly adjustment),
     which keeps turnover and therefore costs low; ``"daily"`` revises
-    every bar.
+    every bar. The newest bar counts as a month end only when the next
+    weekday falls in another month, so a live run does not revise the
+    count every day. If a holiday follows the true last trading day, the
+    revision is made one bar late, never early.
     """
     if rebalance not in ("monthly", "daily"):
         raise ValueError(f"unknown rebalance: {rebalance}")
@@ -409,7 +476,9 @@ def volatility_adjusted_long(
     if rebalance == "monthly":
         # Keep only month-end decisions, carry them through the next month.
         month = pd.Series(df.index.to_period("M"), index=df.index)
-        is_month_end = month != month.shift(-1)
+        next_month = month.shift(-1)
+        next_month.iloc[-1] = (df.index[-1] + pd.offsets.BDay(1)).to_period("M")
+        is_month_end = month != next_month
         target = target.where(is_month_end).ffill().fillna(0.0)
     return target.astype(float)
 

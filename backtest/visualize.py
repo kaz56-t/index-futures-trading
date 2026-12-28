@@ -60,10 +60,9 @@ def strategy_section(
     res: pd.DataFrame,
     bh: pd.DataFrame,
     cfg: Config,
-    cost_per_side: float,
 ) -> str:
     m = metrics(res, cfg)
-    trades = extract_trades(res, cost_per_side, cfg.contracts)
+    trades = extract_trades(res)
     ts = trade_stats(trades)
     parts = [f"<h2>{html.escape(label)}</h2>"]
     rows = [
@@ -254,9 +253,7 @@ def main() -> None:
             params.setdefault("allow_short", cfg.allow_short)
         res = run_backtest(df, fn(df, **params), contract, cfg)
         label = name + (f" {json.dumps(params, ensure_ascii=False)}" if params else "")
-        sections.append(
-            strategy_section(name, label, res, bh, cfg, contract.cost_per_contract_side)
-        )
+        sections.append(strategy_section(name, label, res, bh, cfg))
         print(label, json.dumps(metrics(res, cfg), ensure_ascii=False))
 
     period = f"{df.index[0].date()} 〜 {df.index[-1].date()}（{len(df):,}本）"

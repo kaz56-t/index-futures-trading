@@ -38,6 +38,26 @@ def fetch_stooq() -> pd.DataFrame:
     return df
 
 
+def apply_adjustment(quote: dict, adj: list) -> dict:
+    """Scale open/high/low by adjclose/close so all prices share one basis.
+
+    Replacing only the close would leave a fake open->close move of the
+    size of the adjustment, which execution="next_open" books as P&L.
+    """
+    factor = [
+        a / c if a is not None and c else None
+        for a, c in zip(adj, quote["close"], strict=True)
+    ]
+    scaled = {
+        col: [
+            v * f if v is not None and f is not None else None
+            for v, f in zip(quote[col], factor, strict=True)
+        ]
+        for col in ("open", "high", "low")
+    }
+    return {**quote, **scaled, "close": adj}
+
+
 def fetch_yahoo(ticker: str = "^N225") -> pd.DataFrame:
     period1 = int(datetime(1985, 1, 1, tzinfo=UTC).timestamp())
     period2 = int(datetime.now(UTC).timestamp())
@@ -55,7 +75,7 @@ def fetch_yahoo(ticker: str = "^N225") -> pd.DataFrame:
     # for price indices it equals close.
     adj = result["indicators"].get("adjclose", [{}])[0].get("adjclose")
     if adj:
-        quote = {**quote, "close": adj}
+        quote = apply_adjustment(quote, adj)
     df = pd.DataFrame(
         {
             "date": pd.to_datetime(result["timestamp"], unit="s", utc=True)

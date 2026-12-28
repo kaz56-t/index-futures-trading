@@ -8,6 +8,7 @@ on:
       - 'fix/**'
       - 'docs/**'
       - 'chore/**'
+      - 'claude/**'
 
 permissions:
   contents: read
