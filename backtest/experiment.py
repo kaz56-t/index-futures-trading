@@ -19,6 +19,8 @@ Spec (JSON, see experiments/*.json):
   "slippage_ticks": 1.0, "execution": "close" | "next_open",
   "bars_per_year": 245,          // Sharpe annualisation (intraday: bars/yr)
   "daytime_only": false,         // keep 08:45-15:45 JST bars only
+  "day_night_bars": false,       // turn intraday bars into two per date:
+                                 // night (prev close -> open) and day
   "flat_last_bars": 2,           // force target 0 on the last N bars of
                                  // each date (session end moved over the
                                  // years, so a clock time would not work)
@@ -134,6 +136,27 @@ def daytime_only(df: pd.DataFrame) -> pd.DataFrame:
     """
     times = _jst_times(df.index)
     return df[(times >= "08:45") & (times < "15:45")]
+
+
+def day_night_bars(df: pd.DataFrame) -> pd.DataFrame:
+    """Two bars per date from intraday data: the night, then the day session.
+
+    Night bar: previous day-session close -> today's day-session open,
+    stamped at the open. Day bar: open -> close, stamped at the close.
+    The 15:45 closing-auction bar is included. With execution="close" a
+    decision fills at exactly these auction prices.
+    """
+    times = _jst_times(df.index)
+    day = df[(times >= "08:45") & (times <= "15:45")]
+    stamp = pd.Series(day.index, index=day.index)
+    by_date = day.index.date
+    opens = day["open"].groupby(by_date).first().to_numpy()
+    closes = day["close"].groupby(by_date).last().to_numpy()
+    night = pd.DataFrame({"open": np.r_[opens[0], closes[:-1]], "close": opens})
+    night.index = pd.DatetimeIndex(stamp.groupby(by_date).first())
+    session = pd.DataFrame({"open": opens, "close": closes})
+    session.index = pd.DatetimeIndex(stamp.groupby(by_date).last())
+    return pd.concat([night, session]).sort_index()
 
 
 def apply_flat_last_bars(target: pd.Series, flat_last_bars: int) -> pd.Series:
@@ -255,6 +278,8 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
         df = df[df.index <= data["end"]]
     if spec.get("daytime_only"):
         df = daytime_only(df)
+    if spec.get("day_night_bars"):
+        df = day_night_bars(df)
     rolls = load_rolls(data["rolls"]) if data.get("rolls") else None
     base = CONTRACTS[spec.get("contract", "nikkei225_micro")]
     slip = float(spec.get("slippage_ticks", 1.0))
@@ -329,6 +354,7 @@ def run_spec(spec_path: Path, registry: Path = REGISTRY) -> list[dict]:
                     spec.get("split"),
                     cfg.execution,
                     spec.get("daytime_only"),
+                    spec.get("day_night_bars"),
                     spec.get("flat_last_bars"),
                     cfg.bars_per_year,
                 ],

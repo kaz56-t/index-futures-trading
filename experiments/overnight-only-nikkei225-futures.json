@@ -1,0 +1,28 @@
+{
+  "name": "overnight-only-nikkei225-futures",
+  "hypothesis": "日経225の上昇は主に日中引け→翌日中寄りに発生している（指数で2013年以降+5.4bp/日、日中は+0.4bp/日）。先物でも夜間だけ持てば、日中のぶれを避けて買い持ちより高い Sharpe になるはず。ただし毎日1往復するため、片道61円のコストで消える可能性が高い。引けと寄りのオークション価格で約定すると仮定する。パラメータなしの1通り。",
+  "contract": "nikkei225_micro",
+  "capital_yen": 500000,
+  "slippage_ticks": 1.0,
+  "split": {
+    "type": "walk_forward",
+    "folds": 5
+  },
+  "contracts": 1,
+  "execution": "close",
+  "day_night_bars": true,
+  "bars_per_year": 490,
+  "data": {
+    "csv": "data/225labo/n225_15m.csv",
+    "source": "225Labo Nikkei225 futures 15m -> day-session open/close",
+    "start": "2001-01-01",
+    "end": "2026-12-24",
+    "rolls": "data/225labo/n225_rolls.csv"
+  },
+  "strategies": [
+    {
+      "name": "overnight_only",
+      "params_grid": {}
+    }
+  ]
+}
