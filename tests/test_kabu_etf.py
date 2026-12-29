@@ -14,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from live.broker import OrderRequest, OrderSide, OrderStatus  # noqa: E402
 from live.kabu import JST, KabuApiError, KabuConfig  # noqa: E402
 from live.kabu_etf import (  # noqa: E402
+    ALLOWED_ETFS,
+    ETFS_BY_ASSET,
     EtfConfig,
     KabuEtfBroker,
     check_tse_session,
@@ -23,13 +25,14 @@ from live.kabu_etf import (  # noqa: E402
 OPEN_TIME = datetime(2026, 12, 29, 10, 0, tzinfo=JST)  # 火曜の前場
 
 
-def holding(qty, symbol="1321", account_type=4, hold=0):
+def holding(qty, symbol="1321", account_type=4, hold=0, value=100_000):
     return {
         "Symbol": symbol,
         "AccountType": account_type,
         "LeavesQty": qty,
         "HoldQty": hold,
         "ProfitLoss": 99999,
+        "Valuation": value,
     }
 
 
@@ -57,7 +60,11 @@ class FakeTransport:
             assert query["product"] == ["1"]  # 現物だけを照会する
         responses = {
             "/token": {"Token": "tok"},
-            "/positions": self.positions,
+            "/positions": [
+                p
+                for p in self.positions
+                if "symbol" not in query or p["Symbol"] in query["symbol"]
+            ],
             "/orders": self.orders,
             "/wallet/cash": self.wallet,
             "/symbol/1321@1": {"TradingUnit": self.unit},
@@ -122,7 +129,7 @@ def test_sell_body():
 
 
 @pytest.mark.parametrize("symbol", ["7203", "1570", "NK225micro", "999"])
-def test_only_index_etfs(symbol):
+def test_only_allowed_etfs(symbol):
     t = FakeTransport()
     with pytest.raises(KabuApiError, match="許可リスト"):
         make_broker(t).place_order(buy(symbol=symbol))
@@ -135,6 +142,18 @@ def test_only_index_etfs(symbol):
         ({"unit": 10}, buy(5), "売買単位"),
         ({}, buy(9), "上限"),
         ({"positions": [holding(8)]}, buy(1), "上限"),
+        # 合計の上限は他のETFの保有額も含める
+        ({"positions": [holding(9, "1540", value=450_000)]}, buy(1), "合計保有額"),
+        ({"positions": [holding(9, "1540", value=None)]}, buy(1), "保有額を取得"),
+        (
+            {
+                "orders": [
+                    {"Symbol": "1540", "State": 3, "OrderQty": 1, "Side": "2"},
+                ]
+            },
+            buy(1),
+            "別のETF",
+        ),
         ({"wallet": {"AuKCStockAccountWallet": 59_999}}, buy(1), "買付可能額"),
         ({"wallet": {}}, buy(1), "買付可能額"),
         ({"price": None}, buy(1), "現在値"),
@@ -158,6 +177,16 @@ def test_rejected_before_sending(kwargs, request_, message):
     with pytest.raises(KabuApiError, match=message):
         make_broker(t).place_order(request_)
     assert t.sent() == []
+
+
+def test_total_limit_ignores_individual_stocks():
+    t = FakeTransport(positions=[holding(100, "7203", value=900_000)])
+    make_broker(t).place_order(buy())
+    assert len(t.sent()) == 1
+
+
+def test_allowed_list_has_no_duplicates():
+    assert len(ALLOWED_ETFS) == sum(len(g) for g in ETFS_BY_ASSET.values())
 
 
 def test_sell_allowed_even_above_position_limit():
@@ -222,7 +251,7 @@ def test_account_uses_daily_change_not_cumulative_pnl():
 
 def test_position_limit_is_configurable():
     t = FakeTransport()
-    broker = make_broker(t, etf_config=EtfConfig(max_position_yen=59_999))
+    broker = make_broker(t, etf_config=EtfConfig(max_total_yen=59_999))
     with pytest.raises(KabuApiError, match="上限"):
         broker.place_order(buy())
 
