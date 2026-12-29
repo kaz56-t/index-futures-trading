@@ -137,7 +137,12 @@ def session_exchange(now: datetime) -> int:
 
 
 class KabuBroker(Broker):
-    """Broker抽象のkabuステーションAPI実装（先物のみ）。"""
+    """Broker抽象のkabuステーションAPI実装（先物のみ）。
+
+    現物ETFは live/kabu_etf.py の KabuEtfBroker を使う。
+    """
+
+    PRODUCT = "3"  # 照会する商品区分（3=先物）
 
     def __init__(
         self,
@@ -233,7 +238,7 @@ class KabuBroker(Broker):
     def _positions(self, symbol: str) -> list[dict[str, Any]]:
         code = self.resolve_symbol(symbol)
         data = self._request(
-            "GET", "/positions", params={"product": "3", "symbol": code}
+            "GET", "/positions", params={"product": self.PRODUCT, "symbol": code}
         )
         return data or []
 
@@ -247,13 +252,13 @@ class KabuBroker(Broker):
     def get_account(self) -> AccountSnapshot:
         wallet = self._request("GET", "/wallet/future") or {}
         cash = float(wallet.get("FutureTradeLimit") or 0)
-        positions = self._request("GET", "/positions", params={"product": "3"})
+        positions = self._request("GET", "/positions", params={"product": self.PRODUCT})
         pnl = sum(float(p.get("ProfitLoss") or 0) for p in (positions or []))
         return AccountSnapshot(cash_yen=cash, daily_pnl_yen=pnl)
 
     def open_orders(self, symbol: str) -> list[OrderResult]:
         code = self.resolve_symbol(symbol)
-        data = self._request("GET", "/orders", params={"product": "3"}) or []
+        data = self._request("GET", "/orders", params={"product": self.PRODUCT}) or []
         results = []
         for order in data:
             if order.get("Symbol") != code:
