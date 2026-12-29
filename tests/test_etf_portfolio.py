@@ -104,5 +104,5 @@ def test_sizing_caps_past_loss():
 
 def test_evaluate_runs_and_judges_each_rule():
     table = evaluate(make_prices())
-    assert set(table.index) >= {"equal4", "momentum_top2", "nikkei_trend"}
+    assert set(table.index) >= {"equal", "momentum_top", "nikkei_trend"}
     assert table.drop(index="hold_nikkei")["pass"].isin([True, False]).all()

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Long-only cash ETF portfolios: Nikkei 225, gold, crude oil, semiconductors.
+"""Long-only cash ETF portfolios across asset classes.
 
 Rules and pass criteria are fixed here before looking at results; there is
 no parameter search. Decisions use the last close of each month and trade at
 the next day's close. Returns are in yen, dividends included, before tax.
 
 Tokyo-listed commodity and semiconductor ETFs are young, so the test uses
-US-listed ETFs converted to yen (GLD, USO, SOXX). ``tracking`` compares them
-with the Tokyo ETFs one would actually buy. Nikkei is 1330.T, joined to the
+US-listed ETFs converted to yen. ``tracking`` compares them with the Tokyo
+ETFs one would actually buy. Nikkei is 1330.T, joined to the
 index before the ETF data starts; Yahoo has no dividends for it before 2013,
 so a constant yield is added there. US closes are known in Tokyo only the
 next morning, so US series are moved to the next Tokyo trading day.
@@ -15,7 +15,7 @@ next morning, so US series are moved to the next Tokyo trading day.
 Usage:
     python3 backtest/fetch_data.py            # Nikkei index
     python3 backtest/etf_portfolio.py --fetch # ETFs and USDJPY
-    python3 backtest/etf_portfolio.py
+    python3 backtest/etf_portfolio.py --universe broad7
 """
 
 from __future__ import annotations
@@ -38,13 +38,29 @@ DATA_DIR = Path("data/etf")
 DAYS = 245
 INDEX_CSV = Path("data/nikkei225_daily.csv")
 NIKKEI_ETF = "1330.T"
-US_PROXIES = {"gold": "GLD", "oil": "USO", "semi": "SOXX"}
+UNIVERSES = {
+    # first test: the assets the user named
+    "named4": {"gold": "GLD", "oil": "USO", "semi": "SOXX"},
+    # one fund per major asset class, no themes picked with hindsight
+    "broad7": {
+        "us_stock": "SPY",
+        "emerging": "EEM",
+        "us_reit": "VNQ",
+        "us_bond": "IEF",
+        "gold": "GLD",
+        "oil": "USO",
+    },
+}
 TOKYO_ETFS = {  # asset it is compared with
     "1540.T": "gold",
     "1671.T": "oil",
     "2243.T": "semi",
     "2644.T": "semi",
     "200A.T": "semi",
+    "1557.T": "us_stock",
+    "1681.T": "emerging",
+    "1656.T": "us_bond",
+    "1659.T": "us_reit",
 }
 # Splits Yahoo leaves out that are too small for fix_split_jumps
 KNOWN_SPLITS = {"2644.T": (pd.Timestamp("2024-10-09"), 2)}
@@ -93,14 +109,14 @@ def to_tokyo(usd: pd.Series, fx: pd.Series, days: pd.DatetimeIndex) -> pd.Series
     return yen.reindex(days, method="ffill", limit=10)
 
 
-def load_prices(data_dir: Path = DATA_DIR) -> pd.DataFrame:
+def load_prices(universe: str = "named4", data_dir: Path = DATA_DIR) -> pd.DataFrame:
     """Yen prices on Tokyo trading days."""
     nikkei = nikkei_total_return(
         read_close(INDEX_CSV), read_close(data_dir / f"{NIKKEI_ETF}.csv")
     )
     fx = drop_bad_ticks(read_close(data_dir / f"{FX}.csv"))
     out = {"nikkei": nikkei}
-    for asset, ticker in US_PROXIES.items():
+    for asset, ticker in UNIVERSES[universe].items():
         out[asset] = to_tokyo(read_close(data_dir / f"{ticker}.csv"), fx, nikkei.index)
     return pd.DataFrame(out).dropna()
 
@@ -109,6 +125,8 @@ def tracking(prices: pd.DataFrame, data_dir: Path = DATA_DIR) -> pd.DataFrame:
     """Tokyo ETFs against the proxies over their common months."""
     rows = {}
     for ticker, asset in TOKYO_ETFS.items():
+        if asset not in prices:
+            continue
         pair = pd.DataFrame(
             {"etf": read_close(data_dir / f"{ticker}.csv"), "proxy": prices[asset]}
         ).dropna()
@@ -140,7 +158,8 @@ def decide_weights(prices: pd.DataFrame) -> dict[str, pd.DataFrame]:
     inverse = (1 / vol).div((1 / vol).sum(axis=1), axis=0)
     trend = monthly > monthly.rolling(TREND_MONTHS).mean()
     momentum = monthly / monthly.shift(MOMENTUM_MONTHS) - 1
-    top2 = (momentum.rank(axis=1, ascending=False, method="first") <= 2) & (
+    slots = n // 2
+    top = (momentum.rank(axis=1, ascending=False, method="first") <= slots) & (
         momentum > 0
     )
     pair = equal * 0.0
@@ -149,10 +168,10 @@ def decide_weights(prices: pd.DataFrame) -> dict[str, pd.DataFrame]:
     solo["nikkei"] = 1.0
     return {
         "nikkei_gold": pair,
-        "equal4": equal,
-        "inverse_vol4": inverse,
-        "equal4_trend": equal * trend,
-        "momentum_top2": top2 * 0.5,
+        "equal": equal,
+        "inverse_vol": inverse,
+        "equal_trend": equal * trend,
+        "momentum_top": top / slots,
         "nikkei_trend": solo * trend,
     }
 
@@ -225,7 +244,7 @@ def evaluate(prices: pd.DataFrame) -> pd.DataFrame:
     2. the Sharpe gain is positive in both halves of the period
     3. the Sharpe gain stays positive at three times the cost
 
-    ``vs_equal4`` shows whether timing adds anything beyond diversifying.
+    ``vs_equal`` shows whether timing adds anything beyond diversifying.
     """
     ret = all_returns(prices)
     stressed = all_returns(prices, COST_STRESS)
@@ -251,9 +270,9 @@ def evaluate(prices: pd.DataFrame) -> pd.DataFrame:
                 "gain_stress": stress,
                 "pass": gain["ci90_low"] > 0 and min(halves) > 0 and stress > 0,
             }
-        if name in ("equal4_trend", "momentum_top2", "inverse_vol4"):
-            versus = sharpe_gain(r, ret["equal4"])
-            row["vs_equal4"] = (
+        if name in ("equal_trend", "momentum_top", "inverse_vol"):
+            versus = sharpe_gain(r, ret["equal"])
+            row["vs_equal"] = (
                 f"{versus['gain']:+.2f} [{versus['ci90_low']:+.2f}, "
                 f"{versus['ci90_high']:+.2f}]"
             )
@@ -263,7 +282,8 @@ def evaluate(prices: pd.DataFrame) -> pd.DataFrame:
 
 def fetch(data_dir: Path = DATA_DIR) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
-    for ticker in sorted({NIKKEI_ETF, *US_PROXIES.values(), *TOKYO_ETFS, FX}):
+    proxies = {t for u in UNIVERSES.values() for t in u.values()}
+    for ticker in sorted(proxies | {*TOKYO_ETFS, NIKKEI_ETF, FX}):
         path = data_dir / f"{ticker}.csv"
         if path.exists():
             continue
@@ -277,11 +297,12 @@ def fetch(data_dir: Path = DATA_DIR) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--fetch", action="store_true")
+    ap.add_argument("--universe", choices=[*UNIVERSES], default="named4")
     args = ap.parse_args()
     if args.fetch:
         fetch()
         return
-    prices = load_prices()
+    prices = load_prices(args.universe)
     table = evaluate(prices)
     span = all_returns(prices).index
     print(f"{span[0].date()}..{span[-1].date()} ({len(span)} days)")
