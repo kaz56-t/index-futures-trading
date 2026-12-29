@@ -1,16 +1,16 @@
-"""kabuステーションAPIで指数ETFの現物を売買するクライアント。
+"""kabuステーションAPIでETFの現物を売買するクライアント。
 
 接続・認証・環境の切り替えは live/kabu.py と共通（既定は検証環境）。
 発注は POST /sendorder（現物・信用）を使い、現物の成行だけを出す。
 
 発注前に必ず確かめること（1つでも外れたら発注しない）:
-- 銘柄が許可リスト（INDEX_ETFS）にある。会社の制約で個別株は禁止、
-  指数のみ可なので、リスト外は設定でも許可できない
+- 銘柄が許可リスト（ALLOWED_ETFS）にある。会社の制約で個別株は禁止
+  なので、リスト外は設定でも許可できない。ETFを足すときはコードを直す
 - 東証の取引時間内（前場 9:00-11:30、後場 12:30-15:25）。時間外の注文は
   次の営業日に持ち越されるため出さない。有効期限も当日を明示する
 - 数量が売買単位の倍数
 - 同じ銘柄の未約定注文がない
-- 買い: 買った後の保有額が上限以内で、買付可能額が足りる
+- 買い: 買った後の、許可リスト全銘柄の保有額の合計が上限以内で、買付可能額が足りる
 - 売り: 保有数量の範囲内（信用の売り建てはしない）
 
 金額の判定は現在値での概算。成行なので実際の約定額は多少ずれる。
@@ -38,30 +38,93 @@ from live.broker import (
 )
 from live.kabu import JST, KabuApiError, KabuBroker, KabuConfig, Transport
 
-# 日経平均・TOPIXにそのまま連動するETF（レバレッジ・インバース・業種別・
-# 高配当などは入れない）。出典: JPX ETF銘柄一覧（2026-12-29確認）
-# https://www.jpx.co.jp/equities/products/etfs/issues/01-01.html
-INDEX_ETFS = {
-    "1320": "iFreeETF 日経225（年1回決算型）",
-    "1321": "NEXT FUNDS 日経225連動型",
-    "1329": "iシェアーズ・コア 日経225",
-    "1330": "上場インデックスファンド225",
-    "1346": "MAXIS 日経225",
-    "1397": "SMDAM 日経225",
-    "1578": "上場インデックスファンド日経225（ミニ）",
-    "2525": "NZAM ETF 日経225",
-    "2624": "iFreeETF 日経225（年4回決算型）",
-    "632A": "グローバルX 日経225",
-    "1305": "iFreeETF TOPIX（年1回決算型）",
-    "1306": "NEXT FUNDS TOPIX連動型",
-    "1308": "上場インデックスファンドTOPIX",
-    "1348": "MAXIS トピックス",
-    "1473": "One ETF トピックス",
-    "1475": "iシェアーズ・コア TOPIX",
-    "2524": "NZAM ETF TOPIX",
-    "2557": "SMDAM トピックス",
-    "2625": "iFreeETF TOPIX（年4回決算型）",
-    "630A": "ニッセイETF TOPIX（年4回決算型）",
+# 主な資産分野の、指数や商品価格にそのまま連動するETF。レバレッジ・
+# インバース・オプション利用型と、海外籍（外国証券扱い）は入れない。
+# 出典: JPX ETF銘柄一覧（2026-12-29確認）
+# https://www.jpx.co.jp/equities/products/etfs/issues/01.html
+ETFS_BY_ASSET = {
+    "日経225": {
+        "1320": "iFreeETF 日経225（年1回決算型）",
+        "1321": "NEXT FUNDS 日経225連動型",
+        "1329": "iシェアーズ・コア 日経225",
+        "1330": "上場インデックスファンド225",
+        "1346": "MAXIS 日経225",
+        "1397": "SMDAM 日経225",
+        "1578": "上場インデックスファンド日経225（ミニ）",
+        "2525": "NZAM ETF 日経225",
+        "2624": "iFreeETF 日経225（年4回決算型）",
+        "632A": "グローバルX 日経225",
+    },
+    "TOPIX": {
+        "1305": "iFreeETF TOPIX（年1回決算型）",
+        "1306": "NEXT FUNDS TOPIX連動型",
+        "1308": "上場インデックスファンドTOPIX",
+        "1348": "MAXIS トピックス",
+        "1473": "One ETF トピックス",
+        "1475": "iシェアーズ・コア TOPIX",
+        "2524": "NZAM ETF TOPIX",
+        "2557": "SMDAM トピックス",
+        "2625": "iFreeETF TOPIX（年4回決算型）",
+        "630A": "ニッセイETF TOPIX（年4回決算型）",
+    },
+    "日本株（その他）": {
+        "1489": "NEXT FUNDS 日経平均高配当株50",
+        "1591": "NEXT FUNDS JPX日経400",
+        "2516": "東証グロース250ETF",
+    },
+    "半導体株": {
+        "200A": "NEXT FUNDS 日経半導体株",
+        "213A": "上場インデックスファンド日経半導体株",
+        "221A": "MAXIS 日経半導体株",
+        "2243": "グローバルX 半導体（米国SOX指数）",
+        "2644": "グローバルX 半導体関連-日本株式",
+        "346A": "NEXT FUNDS S&P500 半導体・製造装置",
+    },
+    "米国株": {
+        "1545": "NEXT FUNDS NASDAQ-100（ヘッジなし）",
+        "1546": "NEXT FUNDS NYダウ（ヘッジなし）",
+        "1547": "上場インデックスファンド米国株式（S&P500）",
+        "1655": "iシェアーズ S&P500 米国株",
+        "2558": "MAXIS 米国株式（S&P500）",
+        "2631": "MAXIS ナスダック100",
+        "2633": "NEXT FUNDS S&P500（ヘッジなし）",
+        "2840": "iFreeETF NASDAQ100（ヘッジなし）",
+    },
+    "世界・新興国株": {
+        "1550": "MAXIS 海外株式（MSCIコクサイ）",
+        "1657": "iシェアーズ・コア MSCI 先進国株（除く日本）",
+        "1658": "iシェアーズ・コア MSCI 新興国株",
+        "1678": "NEXT FUNDS インド株式（Nifty 50）",
+        "1681": "上場インデックスファンド海外新興国株式",
+        "2559": "MAXIS 全世界株式（オール・カントリー）",
+    },
+    "REIT": {
+        "1343": "NEXT FUNDS 東証REIT指数",
+        "1476": "iシェアーズ・コア Jリート",
+        "1659": "iシェアーズ 米国リート",
+        "2515": "NEXT FUNDS 外国REIT",
+    },
+    "債券": {
+        "1482": "iシェアーズ・コア 米国債7-10年（ヘッジあり）",
+        "1656": "iシェアーズ・コア 米国債7-10年",
+        "2255": "iシェアーズ 米国債20年超",
+        "2561": "iシェアーズ・コア 日本国債",
+        "2620": "iシェアーズ 米国債1-3年",
+    },
+    "貴金属": {
+        "1328": "NEXT FUNDS 金価格連動型",
+        "1540": "純金上場信託（現物国内保管型）",
+        "1541": "純プラチナ上場信託（現物国内保管型）",
+        "1542": "純銀上場信託（現物国内保管型）",
+        "314A": "iシェアーズ ゴールド",
+    },
+    "原油": {
+        "1671": "WTI原油価格連動型",
+        "1699": "NEXT FUNDS NOMURA原油インデックス",
+    },
+}
+ALLOWED_ETFS = {
+    code: name for group in ETFS_BY_ASSET.values() for code, name in group.items()
 }
 
 EXCHANGE_TSE = 1  # 銘柄情報・時価の照会用（照会はSORを受け付けない）
@@ -72,7 +135,7 @@ EXCHANGE_SOR = 9  # 発注用。SOR注文なら手数料無料
 class EtfConfig:
     """現物ETFの発注設定。"""
 
-    max_position_yen: float = 500_000  # 1銘柄の保有額の上限（買いのみ判定）
+    max_total_yen: float = 500_000  # 許可リスト全体の保有額の上限（買いのみ判定）
     account_type: int = 4  # 口座種別: 4=特定、2=一般
     fund_type: str = "02"  # 買付時の預り区分: 02=保護、AA=信用代用
 
@@ -104,7 +167,7 @@ def check_tse_session(now: datetime) -> None:
 
 
 class KabuEtfBroker(KabuBroker):
-    """指数ETFの現物だけを扱う Broker 実装。数量の単位は口。"""
+    """許可リストのETFの現物だけを扱う Broker 実装。数量の単位は口。"""
 
     PRODUCT = "1"  # 現物
 
@@ -122,20 +185,50 @@ class KabuEtfBroker(KabuBroker):
 
     # --- 照会 ---------------------------------------------------------
     def resolve_symbol(self, symbol: str) -> str:
-        if symbol not in INDEX_ETFS:
+        if symbol not in ALLOWED_ETFS:
             raise KabuApiError(
-                f"許可リストにない銘柄です: {symbol}（指数ETFのみ取引できます）"
+                f"許可リストにない銘柄です: {symbol}（許可したETFのみ取引できます）"
             )
         return symbol
 
-    def _positions(self, symbol: str) -> list[dict[str, Any]]:
-        """対象銘柄のうち、設定した口座種別の保有分だけを返す。"""
+    def _holdings(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        """許可リストのETFのうち、設定した口座種別の保有分を返す。"""
+        params = {"product": self.PRODUCT}
+        if symbol is not None:
+            params["symbol"] = symbol
         return [
             p
-            for p in super()._positions(symbol)
-            if str(p.get("Symbol")) == symbol
+            for p in self._request("GET", "/positions", params=params) or []
+            if str(p.get("Symbol")) in ALLOWED_ETFS
+            and symbol in (None, str(p.get("Symbol")))
             and int(p.get("AccountType") or 0) == self.etf_config.account_type
+            and float(p.get("LeavesQty") or 0) > 0
         ]
+
+    def _positions(self, symbol: str) -> list[dict[str, Any]]:
+        return self._holdings(self.resolve_symbol(symbol))
+
+    def _other_holdings_yen(self, symbol: str) -> float:
+        """対象銘柄以外の保有額。金額が取れなければ発注させない。"""
+        total = 0.0
+        for p in self._holdings():
+            if str(p["Symbol"]) == symbol:
+                continue
+            value = float(p.get("Valuation") or 0)
+            if value <= 0:
+                raise KabuApiError(f"保有額を取得できません: {p['Symbol']}")
+            total += value
+        return total
+
+    def _pending_buy(self) -> bool:
+        """許可リストのどれかに未約定の買い注文があるか。"""
+        orders = self._request("GET", "/orders", params={"product": self.PRODUCT})
+        return any(
+            str(o.get("Symbol")) in ALLOWED_ETFS
+            and str(o.get("Side")) == "2"
+            and int(o.get("State") or 0) != 5
+            for o in orders or []
+        )
 
     def get_position(self, symbol: str) -> int:
         # 現物は必ず買い持ちなので売買区分（Side）は見ない
@@ -173,14 +266,14 @@ class KabuEtfBroker(KabuBroker):
         累計なので使わない。当日に売買した分は正確に反映されない。
         """
         pnl = 0.0
-        for symbol in INDEX_ETFS:
-            qty = self.get_position(symbol)
-            if qty:
-                board = self._board(symbol)
-                previous = float(board.get("PreviousClose") or 0)
-                if previous <= 0:
-                    raise KabuApiError(f"前日終値を取得できません: {symbol}")
-                pnl += qty * (float(board["CurrentPrice"]) - previous)
+        for p in self._holdings():
+            symbol = str(p["Symbol"])
+            board = self._board(symbol)
+            previous = float(board.get("PreviousClose") or 0)
+            if previous <= 0:
+                raise KabuApiError(f"前日終値を取得できません: {symbol}")
+            qty = int(float(p["LeavesQty"]))
+            pnl += qty * (float(board["CurrentPrice"]) - previous)
         return AccountSnapshot(cash_yen=self.buying_power(), daily_pnl_yen=pnl)
 
     # --- 発注 ---------------------------------------------------------
@@ -198,7 +291,7 @@ class KabuEtfBroker(KabuBroker):
         price = float(self._board(symbol)["CurrentPrice"])
         plan = EtfOrderPlan(
             symbol=symbol,
-            name=INDEX_ETFS[symbol],
+            name=ALLOWED_ETFS[symbol],
             side=request.side,
             quantity=request.quantity,
             price=price,
@@ -211,11 +304,15 @@ class KabuEtfBroker(KabuBroker):
                     f"売れる数量は{held - locked}口です（売り建てはしません）"
                 )
             return plan
+        if self._pending_buy():
+            raise KabuApiError("別のETFに未約定の買い注文があります")
         after_yen = (held + request.quantity) * price
-        limit = self.etf_config.max_position_yen
+        after_yen += self._other_holdings_yen(symbol)
+        limit = self.etf_config.max_total_yen
         if after_yen > limit:
             raise KabuApiError(
-                f"買付後の保有額 約{after_yen:,.0f}円 が上限 {limit:,.0f}円 を超えます"
+                f"買付後の合計保有額 約{after_yen:,.0f}円 が"
+                f"上限 {limit:,.0f}円 を超えます"
             )
         if plan.estimated_yen > self.buying_power():
             raise KabuApiError(
@@ -290,7 +387,7 @@ def main(
     broker: KabuEtfBroker | None = None,
     ask: Callable[[str], str] = input,
 ) -> int:
-    parser = argparse.ArgumentParser(description="指数ETFの現物発注")
+    parser = argparse.ArgumentParser(description="ETFの現物発注")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="取引できるETFの一覧（接続不要）")
     order = sub.add_parser("order", help="注文内容の確認。--execute で発注")
@@ -303,8 +400,10 @@ def main(
     args = parser.parse_args(argv)
 
     if args.command == "list":
-        for code, name in INDEX_ETFS.items():
-            print(f"{code}  {name}")
+        for asset, etfs in ETFS_BY_ASSET.items():
+            print(f"[{asset}]")
+            for code, name in etfs.items():
+                print(f"  {code}  {name}")
         return 0
 
     try:
