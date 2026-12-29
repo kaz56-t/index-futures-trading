@@ -3,6 +3,7 @@ import zipfile
 from datetime import date, datetime, time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 from openpyxl import Workbook
@@ -10,6 +11,7 @@ from openpyxl import Workbook
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backtest"))
 
 from import_225labo import (  # noqa: E402
+    check_evening_order,
     import_files,
     merge_intraday,
     read_daily,
@@ -134,8 +136,8 @@ def test_validate_rejects_implausible_jump():
         validate(df, "date", daily=True)
 
 
-def test_old_format_split_sheets_and_evening_same_day(tmp_path):
-    # 旧形式（2011年以前）: 日足シートなし、1min①/②分割、夕場は同日
+def test_old_format_split_sheets_and_evening_is_previous_day(tmp_path):
+    # 旧形式（2011年以前）: 日足シートなし、1min①/②分割、夕場は前取引日の夕方
     wb = Workbook()
     ws = wb.active
     ws.title = "1min①"
@@ -145,14 +147,16 @@ def test_old_format_split_sheets_and_evening_same_day(tmp_path):
     ws2 = wb.create_sheet("1min②")
     ws2.append(["日付", "時間", "始値", "高値", "安値", "終値", "出来高"])
     ws2.append([datetime(2009, 1, 6), time(9, 0), 9350, 9360, 9340, 9350, 5])
+    ws2.append([datetime(2009, 1, 6), time(16, 30), 9230, 9230, 9230, 9230, 5])
     path = tmp_path / "old.xlsx"
     wb.save(path)
     assert read_daily(path) is None
     df = read_intraday(path, "1min")
     assert list(df["timestamp"]) == [
         datetime(2009, 1, 5, 9, 0),
-        datetime(2009, 1, 5, 20, 0),  # 夕場は前日に戻さない
+        datetime(2009, 1, 2, 20, 0),  # 先頭の取引日は前営業日で近似
         datetime(2009, 1, 6, 9, 0),
+        datetime(2009, 1, 5, 16, 30),  # 1/6取引日の夕場は1/5の夕方
     ]
 
 
@@ -231,3 +235,17 @@ def test_high_low_expanded_to_include_open_close(tmp_path):
     df = read_intraday(path, "5min")
     assert len(df) == 1  # 終値0の行は落とす
     assert df["high"].iloc[0] == 14540
+
+
+def test_check_evening_order_detects_shifted_night_session():
+    days = pd.bdate_range("2020-01-06", periods=60)
+    close = 20_000 + 200 * np.arange(60) * np.where(np.arange(60) % 2, 1, -1)
+    day = pd.DataFrame(
+        {"timestamp": days + pd.Timedelta(hours=15), "open": close, "close": close}
+    )
+    night = day.assign(timestamp=days + pd.Timedelta(hours=16, minutes=30))
+    check_evening_order(pd.concat([day, night]))
+    # 夜間の足を1取引日後ろに置くと検出する
+    late = night.assign(timestamp=night["timestamp"].shift(-1)).dropna()
+    with pytest.raises(ValueError, match="夜間"):
+        check_evening_order(pd.concat([day, late]))
