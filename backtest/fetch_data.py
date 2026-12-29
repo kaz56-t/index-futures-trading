@@ -92,6 +92,25 @@ def fetch_yahoo(ticker: str = "^N225") -> pd.DataFrame:
     return df
 
 
+def fix_split_jumps(price: pd.Series, threshold: float = 5.0) -> pd.Series:
+    """Rescale history before a missing or misplaced split adjustment.
+
+    Yahoo applies some splits on the wrong day (1306.T is 1/10 for two days
+    in 2026-03) or not at all. A one-day move beyond ``threshold``-fold is
+    treated as a split; its ratio is rounded to a whole number. Smaller
+    splits (2:1 to 5:1) are not repaired and still fail ``clean``.
+    """
+    price = price.astype(float)
+    step = price / price.shift(1)
+    factor = pd.Series(1.0, index=price.index)
+    up, down = step >= threshold, step <= 1 / threshold
+    factor[up] = step[up].round()
+    factor[down] = 1 / (1 / step[down]).round()
+    # each bar is scaled by every split that comes after it
+    later = factor[::-1].cumprod()[::-1].shift(-1, fill_value=1.0)
+    return price * later
+
+
 SOURCES = {"stooq": fetch_stooq, "yahoo": fetch_yahoo}
 
 
